@@ -16,14 +16,31 @@ Restrições configuráveis:
 Objetivo configurável:
 - 'max_clients': maximiza número de clientes únicos alocados
 - 'max_volume': maximiza volume total alocado (dentro das restrições)
+
+A atribuição é um problema de programação inteira mista (MILP), resolvido pelo
+HiGHS via ``scipy.optimize.milp`` em dois estágios lexicográficos:
+- max_clients: 1) máximo de clientes únicos; 2) com esse número fixo, máximo de
+  volume, cada par cliente × ativo no seu lote mínimo. O top-up distribui o resto.
+- max_volume: 1) máximo de volume, cada par entre o mínimo e o máximo;
+  2) com esse volume fixo, máximo de clientes únicos.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from itertools import combinations
 from typing import Optional
+
+import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import coo_matrix
+
+# Quanto o estágio 2 pode perder do volume ótimo do estágio 1 (R$): só a folga
+# numérica do solver, abaixo de um centavo.
+_VOLUME_TOL = 0.005
+# Gap relativo aceito no desempate: 0,1% do volume (max_clients) ou, no
+# max_volume, menos de um cliente para universos de até mil clientes.
+_TIEBREAK_GAP = 1e-3
 
 
 # ---------------------------------------------------------------------------
@@ -121,8 +138,13 @@ class AllocationConfig:
     topup_method: str = "proportional"  # 'proportional' | 'equal'
     max_issuer_pct: Optional[float] = None  # teto por emissor (% PL); None = desligado
     issuer_unknown_policy: str = "warn_allow"  # 'warn_allow' | 'block'
+    time_limit_s: float = 60.0           # limite do solver no objetivo principal
+    tiebreak_time_limit_s: float = 15.0  # limite no desempate (2º estágio)
 
     def __post_init__(self):
+        for name in ("time_limit_s", "tiebreak_time_limit_s"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} deve ser > 0, recebido: {getattr(self, name)}")
         if not 0.0 <= self.min_pct <= 1.0:
             raise ValueError(f"min_pct deve estar em [0, 1], recebido: {self.min_pct}")
         if not 0.0 <= self.max_pct <= 1.0:
@@ -170,6 +192,8 @@ class ClientAllocation:
     issuer: Optional[str] = None
     issuer_exposure_before_pct: Optional[float] = None
     issuer_exposure_after_pct: Optional[float] = None
+    # O que impede aumentar a alocação: 'asset' (max_pct), 'issuer' (teto do
+    # emissor), 'cash' (caixa mínimo), 'offer' (oferta esgotada) ou None (há folga).
     binding_constraint: Optional[str] = None
 
 
@@ -272,11 +296,9 @@ class AllocationEngine:
         # 1. Para cada (cliente, ativo): calcular range válido de alocação
         eligibility = self._build_eligibility(clients, assets)
 
-        # 2. Otimizar: atribuir ativos a clientes
-        if cfg.objective == "max_clients":
-            raw = self._optimize_max_clients(clients, assets, eligibility)
-        else:
-            raw = self._optimize_max_volume(clients, assets, eligibility)
+        # 2. Otimizar: atribuir ativos a clientes (MILP)
+        raw, solver_warnings = self._optimize(clients, assets, eligibility)
+        warnings.extend(solver_warnings)
 
         # 3. Top-up: distribuir cotas remanescentes dentro do max_pct
         if cfg.topup:
@@ -320,23 +342,6 @@ class AllocationEngine:
             round_val = issuer_allocated.get((client.code, asset.issuer), 0.0)
         existing = client.existing_by_issuer.get(asset.issuer, 0.0)
         return max(0.0, cfg.max_issuer_pct * pl - existing - round_val)
-
-    def _apply_issuer_cap(
-        self,
-        client: Client,
-        asset: Asset,
-        max_val: float,
-        max_u: float,
-        issuer_allocated: Optional[dict[tuple[str, str], float]] = None,
-    ) -> tuple[float, float]:
-        headroom = self._issuer_headroom(client, asset, issuer_allocated)
-        if headroom is None:
-            return max_val, max_u
-        capped_val = min(max_val, headroom)
-        if asset.is_discrete:
-            capped_u = math.floor(capped_val / asset.unit_price)
-            return capped_u * asset.unit_price, float(capped_u)
-        return capped_val, capped_val
 
     def _build_eligibility(
         self,
@@ -434,206 +439,196 @@ class AllocationEngine:
         return result
 
     # ------------------------------------------------------------------
-    # Optimization: max clients
+    # Optimization (MILP)
     # ------------------------------------------------------------------
 
-    def _optimize_max_clients(
+    def _optimize(
         self,
         clients: list[Client],
         assets: list[Asset],
         eligibility: dict,
-    ) -> dict[tuple[str, str], float]:
+    ) -> tuple[dict[tuple[str, str], float], list[str]]:
         """
-        Maximiza clientes únicos.
+        Atribui ativos a clientes resolvendo um MILP em dois estágios.
 
-        Estratégia:
-        1. Para cada ativo, computar candidatos elegíveis ordenados por min_units asc.
-        2. Enumerar subsets do ativo mais restrito (menor pool de unidades),
-           e para cada subset verificar a atribuição greedy dos demais ativos.
-        3. Selecionar a configuração com maior número de clientes únicos.
-        4. Desempate: maior volume alocado.
+        Variáveis, por par elegível p = (cliente, ativo):
+            y_p ∈ {0, 1}  o cliente recebe o ativo
+            x_p           cotas (discreto) ou centavos (contínuo), inteiros; só no
+                          max_volume. Contínuo em centavos deixa o volume exato e
+                          evita perder frações de R$ na tolerância do solver.
+                          No max_clients x_p = min_p · y_p, pois reduzir qualquer
+                          alocação ao mínimo não viola nenhuma restrição.
+        e, por cliente, z_c ∈ {0, 1} com z_c ≤ Σ_p∈c y_p (cliente único alocado).
+
+        Restrições: min_p·y_p ≤ x_p ≤ max_p·y_p; Σ_c x ≤ oferta do ativo;
+        Σ_a valor ≤ caixa disponível do cliente; Σ valor do mesmo emissor ≤ folga
+        do emissor. Os limites por par (max_pct, posição existente, caixa e emissor
+        isolados) já vêm de ``_build_eligibility``.
+
+        Retorna ({(cliente, ticker): cotas_ou_valor}, avisos).
         """
-        # Ordenar ativos por total_units/total_value asc (mais restrito primeiro)
-        sorted_assets = sorted(assets, key=lambda a: a.total_value or 0)
-        pl_map = {c.code: c.pl for c in clients}
-        asset_map = {a.ticker: a for a in assets}
+        cfg = self.config
 
-        best_unique = -1
-        best_volume = -1.0
-        best_assignment: dict[tuple[str, str], float] = {}
+        def to_solver_units(a: Asset, units: float, up: bool) -> int:
+            if a.is_discrete:
+                return int(units)
+            cents = units * 100
+            return math.ceil(cents - 1e-6) if up else math.floor(cents + 1e-6)
 
-        # Para o ativo mais restrito, enumerar subsets (até tamanho razoável)
-        primary = sorted_assets[0]
-        remaining_assets = sorted_assets[1:]
-
-        primary_candidates = self._sorted_candidates(clients, primary, eligibility)
-
-        # Limitar enumeração: subsets de tamanho até max_subset_size
-        max_subset_size = min(len(primary_candidates), 6)  # evitar explosão combinatória
-
-        for size in range(max_subset_size, -1, -1):
-            if size == 0:
-                # Tenta sem alocar o ativo primário
-                candidate_subsets = [()]
-            else:
-                candidate_subsets = combinations(range(len(primary_candidates)), size)
-
-            for subset_idx in candidate_subsets:
-                # Construir alocação do ativo primário para este subset
-                primary_alloc: dict[str, float] = {}
-                issuer_allocated: dict[tuple[str, str], float] = {}
-                total_primary = 0.0
-                valid = True
-
-                for i in subset_idx:
-                    cod, min_u = primary_candidates[i]
-                    client = next(c for c in clients if c.code == cod)
-                    _, effective_min_u = self._apply_issuer_cap(
-                        client, primary, primary.value_for(min_u), min_u, issuer_allocated
-                    )
-                    if effective_min_u < min_u:
-                        valid = False
-                        break
-                    min_u = effective_min_u
-                    total_primary += min_u
-                    if total_primary > (primary.total_units if primary.is_discrete
-                                        else primary.total_value):
-                        valid = False
-                        break
-                    primary_alloc[cod] = min_u
-                    if primary.issuer:
-                        key = (cod, primary.issuer)
-                        issuer_allocated[key] = (
-                            issuer_allocated.get(key, 0.0) + primary.value_for(min_u)
-                        )
-
-                if not valid:
+        # (cliente, ativo, mín, máx) em unidades do solver: cotas ou centavos
+        pairs: list[tuple[int, int, int, int]] = []
+        for i, c in enumerate(clients):
+            for j, a in enumerate(assets):
+                e = eligibility.get((c.code, a.ticker), {})
+                if not e.get("eligible"):
                     continue
+                lo = to_solver_units(a, e["min_units"], up=True)
+                hi = to_solver_units(a, e["max_units"], up=False)
+                if 0 < lo <= hi:
+                    pairs.append((i, j, lo, hi))
+        if not pairs:
+            return {}, []
 
-                # Calcular cash residual para cada cliente após alocação primária
-                cash_residual = {c.code: c.cash for c in clients}
-                for cod, units in primary_alloc.items():
-                    cash_residual[cod] -= primary.value_for(units)
+        n_p, n_c = len(pairs), len(clients)
+        volume_mode = cfg.objective == "max_volume"
+        # Layout: [y (n_p) | x (n_p, só max_volume) | z (n_c)]
+        y0 = 0
+        x0 = n_p if volume_mode else None
+        z0 = 2 * n_p if volume_mode else n_p
+        n_var = z0 + n_c
 
-                # Greedy para os demais ativos
-                secondary_alloc: dict[tuple[str, str], float] = {}
-                for sec_asset in remaining_assets:
-                    sec_candidates = self._sorted_candidates(
-                        clients, sec_asset, eligibility,
-                        cash_overrides=cash_residual,
-                        issuer_allocated=issuer_allocated,
-                    )
-                    used = 0.0
-                    cap = sec_asset.total_units if sec_asset.is_discrete else sec_asset.total_value
-                    for cod, min_u in sec_candidates:
-                        client = next(c for c in clients if c.code == cod)
-                        _, effective_min_u = self._apply_issuer_cap(
-                            client, sec_asset, sec_asset.value_for(min_u), min_u,
-                            issuer_allocated,
-                        )
-                        if effective_min_u < min_u:
-                            continue
-                        min_u = effective_min_u
-                        val = sec_asset.value_for(min_u)
-                        if used + (min_u if sec_asset.is_discrete else val) > cap + 1e-9:
-                            continue
-                        if cash_residual.get(cod, 0) < val + self.config.min_cash_pct_after * pl_map[cod]:
-                            continue
-                        secondary_alloc[(cod, sec_asset.ticker)] = min_u
-                        cash_residual[cod] -= val
-                        used += min_u if sec_asset.is_discrete else val
-                        if sec_asset.issuer:
-                            key = (cod, sec_asset.issuer)
-                            issuer_allocated[key] = issuer_allocated.get(key, 0.0) + val
+        price = np.array([
+            assets[j].unit_price if assets[j].is_discrete else 0.01 for _, j, _, _ in pairs
+        ])
+        min_u = np.array([float(lo) for _, _, lo, _ in pairs])
+        max_u = np.array([float(hi) for _, _, _, hi in pairs])
 
-                # Combinar: único por cliente
-                assignment: dict[tuple[str, str], float] = {}
-                for cod, units in primary_alloc.items():
-                    assignment[(cod, primary.ticker)] = units
-                for (cod, ticker), units in secondary_alloc.items():
-                    assignment[(cod, ticker)] = units
+        rows: list[int] = []
+        cols: list[int] = []
+        vals: list[float] = []
+        lb: list[float] = []
+        ub: list[float] = []
 
-                unique = len(set(cod for cod, _ in assignment))
-                volume = sum(
-                    asset_map[t].value_for(u) for (_, t), u in assignment.items()
-                )
+        def add_row(entries: list[tuple[int, float]], lo: float, hi: float) -> None:
+            r = len(lb)
+            for col, v in entries:
+                rows.append(r)
+                cols.append(col)
+                vals.append(v)
+            lb.append(lo)
+            ub.append(hi)
 
-                if (unique > best_unique) or (unique == best_unique and volume > best_volume):
-                    best_unique = unique
-                    best_volume = volume
-                    best_assignment = assignment
+        # "quantidade" do par em cotas/R$ e em R$, como (coluna, coeficiente)
+        def qty(p: int) -> tuple[int, float]:
+            return (x0 + p, 1.0) if volume_mode else (y0 + p, min_u[p])
 
-            # Early exit: não há como superar o total de clientes disponíveis
-            if best_unique >= len(clients):
-                break
+        def value(p: int) -> tuple[int, float]:
+            col, coef = qty(p)
+            return col, coef * price[p]
 
-        return best_assignment
+        if volume_mode:
+            for p in range(n_p):
+                add_row([(x0 + p, 1.0), (y0 + p, -min_u[p])], 0.0, np.inf)
+                add_row([(x0 + p, 1.0), (y0 + p, -max_u[p])], -np.inf, 0.0)
 
-    def _optimize_max_volume(
-        self,
-        clients: list[Client],
-        assets: list[Asset],
-        eligibility: dict,
-    ) -> dict[tuple[str, str], float]:
-        """
-        Maximiza volume alocado.
-        Greedy simples: para cada ativo, aloca o máximo possível por cliente
-        ordenado por max_val descending.
-        """
-        assignment: dict[tuple[str, str], float] = {}
-        cash_residual = {c.code: c.cash for c in clients}
-        issuer_allocated: dict[tuple[str, str], float] = {}
-        pl_map = {c.code: c.pl for c in clients}
-        client_map = {c.code: c for c in clients}
+        by_asset: dict[int, list[int]] = {}
+        by_client: dict[int, list[int]] = {}
+        by_issuer: dict[tuple[int, str], list[int]] = {}
+        for p, (i, j, _, _) in enumerate(pairs):
+            by_asset.setdefault(j, []).append(p)
+            by_client.setdefault(i, []).append(p)
+            if cfg.max_issuer_pct is not None and assets[j].issuer:
+                by_issuer.setdefault((i, assets[j].issuer), []).append(p)
 
-        for asset in assets:
-            cap = asset.total_units if asset.is_discrete else asset.total_value
-            used = 0.0
-            candidates = sorted(
-                [(c.code, eligibility.get((c.code, asset.ticker), {}))
-                 for c in clients
-                 if eligibility.get((c.code, asset.ticker), {}).get("eligible")],
-                key=lambda x: -x[1].get("max_val", 0),
+        for j, ps in by_asset.items():
+            a = assets[j]
+            cap = to_solver_units(a, a.total_units if a.is_discrete else a.total_value, up=False)
+            add_row([qty(p) for p in ps], -np.inf, float(cap))
+
+        for i, ps in by_client.items():
+            c = clients[i]
+            avail = c.cash - cfg.min_cash_pct_after * c.pl
+            add_row([value(p) for p in ps], -np.inf, avail)
+            add_row([(z0 + i, 1.0)] + [(y0 + p, -1.0) for p in ps], -np.inf, 0.0)
+
+        for (i, issuer), ps in by_issuer.items():
+            headroom = self._issuer_headroom(clients[i], assets[pairs[ps[0]][1]])
+            add_row([value(p) for p in ps], -np.inf, headroom)
+
+        integrality = np.ones(n_var)
+        upper = np.ones(n_var)
+        upper[z0:] = [1.0 if i in by_client else 0.0 for i in range(n_c)]
+        if volume_mode:
+            upper[x0:x0 + n_p] = max_u
+        bounds = Bounds(np.zeros(n_var), upper)
+
+        obj_clients = np.zeros(n_var)
+        obj_clients[z0:] = 1.0
+        obj_volume = np.zeros(n_var)
+        for p in range(n_p):
+            col, coef = value(p)
+            obj_volume[col] = coef
+
+        first, second = (
+            (obj_volume, obj_clients) if volume_mode else (obj_clients, obj_volume)
+        )
+        warnings: list[str] = []
+
+        def solve(
+            objective: np.ndarray,
+            time_limit: float,
+            gap: float,
+            extra: Optional[LinearConstraint] = None,
+        ):
+            a_mat = coo_matrix((vals, (rows, cols)), shape=(len(lb), n_var)).tocsr()
+            constraints = [LinearConstraint(a_mat, np.array(lb), np.array(ub))]
+            if extra is not None:
+                constraints.append(extra)
+            res = milp(
+                -objective,
+                integrality=integrality,
+                bounds=bounds,
+                constraints=constraints,
+                options={"time_limit": time_limit, "mip_rel_gap": gap},
             )
-            for cod, elig in candidates:
-                client = client_map[cod]
-                max_u = elig["max_units"]
-                max_val = elig["max_val"]
-                max_val, max_u = self._apply_issuer_cap(
-                    client, asset, max_val, max_u, issuer_allocated
-                )
-                # Re-check cash with current residual
-                avail = cash_residual[cod] - self.config.min_cash_pct_after * pl_map[cod]
-                if asset.is_discrete:
-                    max_u_cash = math.floor(avail / asset.unit_price)
-                    effective_max_u = min(max_u, max_u_cash)
-                    if effective_max_u < elig["min_units"]:
-                        continue
-                    remaining_cap = cap - used
-                    alloc_u = min(effective_max_u, math.floor(remaining_cap))
-                    if alloc_u < elig["min_units"]:
-                        continue
-                    assignment[(cod, asset.ticker)] = alloc_u
-                    val = alloc_u * asset.unit_price
-                    cash_residual[cod] -= val
-                    used += alloc_u
-                    if asset.issuer:
-                        key = (cod, asset.issuer)
-                        issuer_allocated[key] = issuer_allocated.get(key, 0.0) + val
-                else:
-                    effective_max_v = min(max_val, avail)
-                    remaining_cap = cap - used
-                    alloc_v = min(effective_max_v, remaining_cap)
-                    if alloc_v < elig["min_units"]:
-                        continue
-                    assignment[(cod, asset.ticker)] = alloc_v
-                    cash_residual[cod] -= alloc_v
-                    used += alloc_v
-                    if asset.issuer:
-                        key = (cod, asset.issuer)
-                        issuer_allocated[key] = issuer_allocated.get(key, 0.0) + alloc_v
+            return res if res.x is not None else None
 
-        return assignment
+        res1 = solve(first, cfg.time_limit_s, 1e-9)
+        if res1 is None:
+            warnings.append("Solver não encontrou solução; nenhuma alocação gerada.")
+            return {}, warnings
+        if res1.status != 0:
+            goal = "volume" if volume_mode else "número de clientes"
+            warnings.append(
+                f"Solver atingiu o limite de {cfg.time_limit_s:g}s sem provar o "
+                f"{goal} ótimo; usada a melhor solução encontrada."
+            )
+        best = float(first @ res1.x)
+        floor = best - _VOLUME_TOL if volume_mode else round(best) - 0.5
+        # O desempate não precisa de prova de ótimo: a restrição garante o
+        # resultado do estágio 1, e o tempo esgotado só deixa o desempate parcial.
+        res2 = solve(
+            second,
+            cfg.tiebreak_time_limit_s,
+            _TIEBREAK_GAP,
+            LinearConstraint(first.reshape(1, -1), floor, np.inf),
+        )
+        sol = res1.x
+        if (
+            res2 is not None
+            and float(first @ res2.x) >= floor - 1e-9
+            and float(second @ res2.x) > float(second @ res1.x)
+        ):
+            sol = res2.x
+
+        assignment: dict[tuple[str, str], float] = {}
+        for p, (i, j, _, _) in enumerate(pairs):
+            if sol[y0 + p] < 0.5:
+                continue
+            a = assets[j]
+            q = int(round(float(np.clip(sol[x0 + p], min_u[p], max_u[p]))))                 if volume_mode else int(min_u[p])
+            assignment[(clients[i].code, a.ticker)] = q if a.is_discrete else q / 100
+        return assignment, warnings
 
     # ------------------------------------------------------------------
     # Top-up
@@ -649,16 +644,19 @@ class AllocationEngine:
         """
         Distribui cotas/valor remanescentes dentro do teto de max_pct.
         Mantém o número de clientes (não adiciona novos no top-up).
+
+        Em cada volta, a parte de cada cliente sai do remanescente do início da
+        volta (proporcional ao PL ou igual). O que o arredondamento deixa vai,
+        uma cota por vez, para os maiores PLs.
         """
         cfg = self.config
         assignment = dict(assignment)
         asset_map = {a.ticker: a for a in assets}
         client_map = {c.code: c for c in clients}
+        pl_map = {c.code: c.pl for c in clients}
 
-        # Cash residual pós-alocação inicial
         cash_res = {c.code: c.cash for c in clients}
         issuer_allocated: dict[tuple[str, str], float] = {}
-        pl_map = {c.code: c.pl for c in clients}
         for (cod, ticker), units in assignment.items():
             asset = asset_map[ticker]
             val = asset.value_for(units)
@@ -668,92 +666,77 @@ class AllocationEngine:
                 issuer_allocated[key] = issuer_allocated.get(key, 0.0) + val
 
         for asset in assets:
-            allocated_clients = [(cod, units) for (cod, t), units in assignment.items()
-                                 if t == asset.ticker]
-            if not allocated_clients:
+            allocated = [cod for (cod, t) in assignment if t == asset.ticker]
+            if not allocated:
                 continue
 
-            used = sum(u for _, u in allocated_clients)
             cap = asset.total_units if asset.is_discrete else asset.total_value
-            leftover = cap - used
-
-            if leftover <= 0:
+            leftover = cap - sum(assignment[(cod, asset.ticker)] for cod in allocated)
+            step = 1 if asset.is_discrete else 1e-6
+            if leftover < step:
                 continue
 
-            # Capacidade de absorção por cliente (max_units - current)
-            absorption = {}
-            for cod, cur_u in allocated_clients:
+            # Folga de cada cliente, em cotas (discreto) ou R$ (contínuo)
+            absorption: dict[str, float] = {}
+            for cod in allocated:
+                cur = assignment[(cod, asset.ticker)]
                 elig = eligibility.get((cod, asset.ticker), {})
-                max_u = elig.get("max_units", cur_u)
-                max_val = elig.get("max_val", asset.value_for(cur_u))
-                client = client_map[cod]
-                max_val, max_u = self._apply_issuer_cap(
-                    client, asset, max_val, max_u, issuer_allocated
+                slack_value = [
+                    asset.value_for(elig.get("max_units", cur) - cur),
+                    cash_res[cod] - cfg.min_cash_pct_after * pl_map[cod],
+                ]
+                headroom = self._issuer_headroom(
+                    client_map[cod], asset, issuer_allocated
                 )
-                avail_cash = cash_res[cod] - cfg.min_cash_pct_after * pl_map[cod]
+                if headroom is not None:
+                    slack_value.append(headroom)
+                slack = asset.units_for(max(0.0, min(slack_value)))
                 if asset.is_discrete:
-                    max_u_cash = math.floor(avail_cash / asset.unit_price)
-                    effective_max = min(max_u, max_u_cash)
-                else:
-                    effective_max = min(max_u, avail_cash)
-                slack = max(0.0, effective_max - cur_u)
-                if slack > 0:
+                    slack = math.floor(slack + 1e-9)
+                if slack >= step:
                     absorption[cod] = slack
 
-            if not absorption:
-                continue
+            def give(cod: str, add: float) -> None:
+                nonlocal leftover
+                assignment[(cod, asset.ticker)] += add
+                val = asset.value_for(add)
+                cash_res[cod] -= val
+                if asset.issuer:
+                    key = (cod, asset.issuer)
+                    issuer_allocated[key] = issuer_allocated.get(key, 0.0) + val
+                absorption[cod] -= add
+                if absorption[cod] < step:
+                    del absorption[cod]
+                leftover -= add
 
-            # Distribuir leftover proporcionalmente ao PL (ou igualmente)
-            for _ in range(100):
-                if leftover < 1e-6:
+            for _ in range(1000):
+                if leftover < step or not absorption:
                     break
-                eligible_cods = list(absorption.keys())
-                if not eligible_cods:
-                    break
-
+                cods = list(absorption)
                 if cfg.topup_method == "proportional":
-                    total_pl = sum(pl_map[c] for c in eligible_cods)
-                    weights = {c: pl_map[c] / total_pl for c in eligible_cods}
+                    total_pl = sum(pl_map[c] for c in cods)
+                    weights = {c: pl_map[c] / total_pl for c in cods}
                 else:
-                    weights = {c: 1 / len(eligible_cods) for c in eligible_cods}
+                    weights = {c: 1 / len(cods) for c in cods}
 
+                pool = leftover
                 distributed = 0.0
-                for cod in eligible_cods:
-                    share = leftover * weights[cod]
+                for cod in cods:
+                    share = pool * weights[cod]
+                    add = min(share, absorption[cod])
                     if asset.is_discrete:
-                        add = min(math.floor(share), math.floor(absorption[cod]))
-                    else:
-                        add = min(share, absorption[cod])
-                    if add <= 0:
-                        continue
-                    assignment[(cod, asset.ticker)] += add
-                    cash_res[cod] -= asset.value_for(add)
-                    if asset.issuer:
-                        key = (cod, asset.issuer)
-                        issuer_allocated[key] = issuer_allocated.get(key, 0.0) + asset.value_for(add)
-                    absorption[cod] -= add
-                    if absorption[cod] <= 1e-6:
-                        del absorption[cod]
-                    distributed += add
-                    leftover -= add
+                        add = math.floor(add)
+                    if add >= step:
+                        give(cod, add)
+                        distributed += add
 
-                if distributed < 1e-9:
-                    # Distribute remainder one unit at a time to largest PL
-                    for cod in sorted(eligible_cods, key=lambda x: -pl_map[x]):
-                        if leftover < (1 if asset.is_discrete else 1e-6):
+                if distributed < step:
+                    if not asset.is_discrete:
+                        break
+                    for cod in sorted(absorption, key=lambda x: -pl_map[x]):
+                        if leftover < 1:
                             break
-                        add = 1 if asset.is_discrete else leftover
-                        if absorption.get(cod, 0) >= add:
-                            assignment[(cod, asset.ticker)] += add
-                            cash_res[cod] -= asset.value_for(add)
-                            if asset.issuer:
-                                key = (cod, asset.issuer)
-                                issuer_allocated[key] = (
-                                    issuer_allocated.get(key, 0.0) + asset.value_for(add)
-                                )
-                            absorption[cod] -= add
-                            leftover -= add
-                    break
+                        give(cod, 1)
 
         return assignment
 
@@ -786,6 +769,12 @@ class AllocationEngine:
                 key = (cod, asset.issuer)
                 issuer_round[key] = issuer_round.get(key, 0.0) + val
 
+        remaining = {
+            a.ticker: (a.total_units if a.is_discrete else a.total_value)
+            - sum(u for (_, t), u in assignment.items() if t == a.ticker)
+            for a in assets
+        }
+
         allocations = []
         for (cod, ticker), units in sorted(assignment.items()):
             asset = asset_map[ticker]
@@ -796,22 +785,27 @@ class AllocationEngine:
             total_exp = (existing + val) / pl if pl > 0 else 0.0
             cash_after = cash_before - spend[cod]
 
+            # Folga em R$ de cada limite superior; a primeira menor que um lote
+            # (uma cota, ou um centavo no contínuo) é a restrição ativa.
+            step = asset.unit_price if asset.is_discrete else 0.01
+            slacks = [
+                ("asset", cfg.max_pct * pl - existing - val),
+                ("cash", cash_after - cfg.min_cash_pct_after * pl),
+                ("offer", asset.value_for(remaining[ticker])),
+            ]
+
             issuer_before_pct = None
             issuer_after_pct = None
-            binding = None
             if cfg.max_issuer_pct is not None and asset.issuer:
                 existing_issuer = issuer_map[cod].get(asset.issuer, 0.0)
                 round_before = issuer_round.get((cod, asset.issuer), 0.0) - val
                 issuer_before_pct = (existing_issuer + round_before) / pl if pl > 0 else 0.0
                 issuer_after_pct = (existing_issuer + round_before + val) / pl if pl > 0 else 0.0
-                asset_cap = cfg.max_pct * pl - existing
-                issuer_cap = cfg.max_issuer_pct * pl - existing_issuer - round_before
-                if issuer_cap <= asset_cap + 1e-6 and val > 0:
-                    binding = "issuer"
-                elif asset_cap <= issuer_cap + 1e-6 and val > 0:
-                    binding = "asset"
-                else:
-                    binding = "cash" if val > 0 else None
+                slacks.insert(1, (
+                    "issuer",
+                    cfg.max_issuer_pct * pl - existing_issuer - round_before - val,
+                ))
+            binding = next((name for name, s in slacks if s < step - 1e-6), None)
 
             allocations.append(ClientAllocation(
                 client_code=cod,
@@ -853,44 +847,3 @@ class AllocationEngine:
             config=cfg,
             warnings=warnings or [],
         )
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    def _sorted_candidates(
-        self,
-        clients: list[Client],
-        asset: Asset,
-        eligibility: dict,
-        cash_overrides: Optional[dict[str, float]] = None,
-        issuer_allocated: Optional[dict[tuple[str, str], float]] = None,
-    ) -> list[tuple[str, float]]:
-        """
-        Retorna [(client_code, min_units_or_val)] ordenados por min_units asc.
-        Aplica cash_overrides e issuer_allocated se fornecidos.
-        """
-        cfg = self.config
-        result = []
-        for client in clients:
-            elig = eligibility.get((client.code, asset.ticker), {})
-            if not elig.get("eligible"):
-                continue
-            min_u = elig["min_units"]
-            min_v = elig["min_val"]
-
-            if cash_overrides is not None:
-                cash = cash_overrides.get(client.code, client.cash)
-                avail = cash - cfg.min_cash_pct_after * client.pl
-                if avail < min_v:
-                    continue
-
-            _, effective_min_u = self._apply_issuer_cap(
-                client, asset, min_v, min_u, issuer_allocated
-            )
-            if effective_min_u < min_u:
-                continue
-
-            result.append((client.code, min_u))
-
-        return sorted(result, key=lambda x: x[1])
