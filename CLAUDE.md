@@ -17,8 +17,8 @@ renda fixa, pesquisa quant (factor investing, risk budgeting) e integrações
 - Commit e push só quando pedido; mudanças vão por branch + PR, nunca direto no `main`.
 
 ## Ambiente
-- Testes e scripts: `.venv/Scripts/python.exe` (Python 3.12). O `python` do PATH
-  é outro (3.15) e não tem numpy/pandas/pytest.
+- Testes e scripts: `.venv/Scripts/python.exe` (Python 3.11, pacote instalado em modo
+  editável). O `python` do PATH é outro (3.13) e não usa este código.
 - Testes: `.venv/Scripts/python.exe -m pytest -q tests/`. São offline (sem
   banco, Fibery ou Bloomberg); um teste novo entra no Git normalmente (`tests/`
   saiu do `.gitignore` no PR #27).
@@ -30,6 +30,10 @@ renda fixa, pesquisa quant (factor investing, risk budgeting) e integrações
   deve funcionar também nessas versões (o job `prod-bloomberg` do CI cobre
   isso). Uma mudança só chega lá depois de o pacote ser reinstalado nessa
   máquina.
+- O PerseveraHub fixa o `persevera-tools` num commit da `main` (`backend/pyproject.toml`)
+  e usa o RBS e o `allocation_engine`. Mudança nesses módulos só chega lá com o merge
+  aqui, a troca do pin no Hub e, se mudar número, registro em `docs/migracao/divergencias.md`
+  do Hub.
 
 ## Banco e n8n
 - **Câmbio em `indicadores`:** `brl_usd` = R$ por US$ (~5,8) e `usd_brl` = US$ por R$ (~0,17).
