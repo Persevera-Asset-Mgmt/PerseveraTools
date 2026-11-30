@@ -1,7 +1,7 @@
 # Otimizador de alocação de ofertas: busca gulosa → MILP
 
 - **Status:** Implementado (branch `feat/allocation-engine-milp`; testes no PR #57)
-- **Atualizado em:** 2026-11-30
+- **Atualizado em:** 2026-11-30 (diagnóstico por cliente)
 
 O `allocation_engine` distribui uma oferta (CRA, CRI, debêntures, fundos) entre
 as carteiras administradas. O Hub o usa na página Otimizador de Alocação
@@ -96,6 +96,44 @@ clientes, contra 91 se o solver tivesse mais tempo.
 - **`AllocationConfig` com dois campos novos:** `time_limit_s` e
   `tiebreak_time_limit_s`. A interface pública não mudou. O Hub só recebe a
   mudança quando atualizar o pin do `persevera-tools`.
+
+## Diagnóstico por cliente (proposta E)
+
+`AllocationResult.diagnostics` traz um registro por par cliente × ativo, com
+`status` e um código de motivo (`REASONS`). `diagnostics_dataframe()` monta a
+tabela, `reason_counts()` conta os motivos por ativo, e `summary()` lista
+esses motivos abaixo de cada ativo.
+
+| Status | Código | Significado |
+|---|---|---|
+| Inelegível | `issuer_unknown` | ativo sem emissor e política `block` |
+| | `existing_at_max` | posição existente já no `max_pct` |
+| | `issuer_at_cap` | exposição ao emissor já no teto |
+| | `existing_in_range` | posição existente já entre `min_pct` e `max_pct` |
+| | `issuer_headroom_below_min` | folga do emissor menor que o lote mínimo |
+| | `lot_too_large` | lote mínimo acima do máximo (PU alto para o PL) |
+| | `insufficient_cash` | caixa disponível menor que o lote mínimo |
+| Não alocado | `offer_exhausted` | oferta esgotada por outros clientes |
+| | `cash_used_in_round` | caixa usado por outros ativos da rodada |
+| | `issuer_used_in_round` | folga do emissor usada por outros ativos da rodada |
+| | `not_selected` | preterido pelo otimizador (só com desempate incompleto) |
+| Alocado | `asset`, `issuer`, `cash`, `offer` ou vazio | o que impede aumentar a alocação |
+
+Com a solução ótima, um par elegível só fica de fora por oferta, caixa ou
+emissor. Os testes conferem isso em 160 universos aleatórios.
+
+Junto com o diagnóstico, mudam dois pontos da elegibilidade:
+
+- **`min_pct = 0`:** passa a permitir alocar a partir de uma cota (ou um
+  centavo, no contínuo). Antes, nenhum par era elegível.
+- **Ativo contínuo com folga do emissor menor que o mínimo:** agora é
+  inelegível (`issuer_headroom_below_min`). Antes, o par era marcado como
+  elegível com mínimo acima do máximo, e o solver o descartava sem motivo
+  registrado.
+
+**Hub:** o resumo (`summary()`) já mostra os motivos quando o pin for
+atualizado. Mostrar a tabela de `diagnostics_dataframe()` na tela exige
+mudança no Hub (rota e página do Otimizador de Alocação).
 
 ## Em aberto
 

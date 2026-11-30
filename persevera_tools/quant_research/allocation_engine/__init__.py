@@ -17,8 +17,10 @@ from .core import (
     AllocationEngine,
     AllocationResult,
     Asset,
+    REASONS,
     Client,
     ClientAllocation,
+    ClientDiagnostic,
     normalize_issuer,
 )
 from .loaders import load_snapshot
@@ -30,6 +32,8 @@ __all__ = [
     "Asset",
     "Client",
     "ClientAllocation",
+    "ClientDiagnostic",
+    "REASONS",
     "load_snapshot",
     "normalize_issuer",
 ]

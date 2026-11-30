@@ -197,6 +197,52 @@ class ClientAllocation:
     binding_constraint: Optional[str] = None
 
 
+# Motivo de cada par cliente × ativo no diagnóstico. Inelegível: o par não cabe
+# nem sozinho. Não alocado: cabia sozinho, mas a rodada usou o que ele precisava.
+# Alocado: o código diz o que impede aumentar (ver ClientAllocation).
+REASONS: dict[str, str] = {
+    # inelegível
+    "issuer_unknown": "ativo sem emissor e política 'block'",
+    "existing_at_max": "posição existente já no máximo por ativo",
+    "issuer_at_cap": "exposição ao emissor já no teto",
+    "existing_in_range": "posição existente já entre o mínimo e o máximo",
+    "issuer_headroom_below_min": "folga do emissor menor que o lote mínimo",
+    "lot_too_large": "lote mínimo acima do máximo por ativo (PU alto para o PL)",
+    "insufficient_cash": "caixa disponível menor que o lote mínimo",
+    # não alocado
+    "offer_exhausted": "oferta esgotada por outros clientes",
+    "cash_used_in_round": "caixa usado por outros ativos da rodada",
+    "issuer_used_in_round": "folga do emissor usada por outros ativos da rodada",
+    "not_selected": "preterido pelo otimizador",
+    # alocado
+    "asset": "no máximo por ativo",
+    "issuer": "no teto do emissor",
+    "cash": "no caixa mínimo",
+    "offer": "oferta esgotada",
+}
+
+
+@dataclass
+class ClientDiagnostic:
+    """Situação de um par cliente × ativo ao fim da rodada."""
+    client_code: str
+    ticker: str
+    status: str                  # 'allocated' | 'not_allocated' | 'ineligible'
+    reason: Optional[str]        # código de REASONS; None = alocado com folga
+    allocated_value: float       # R$ alocado nesta rodada
+    min_value: Optional[float]   # lote mínimo em R$ (None se o par nem teve faixa)
+    max_value: Optional[float]   # máximo em R$ com o par isolado
+    cash_available: float        # caixa acima do mínimo, antes da rodada
+    existing_value: float        # posição existente no ativo
+    existing_issuer_value: float # exposição existente ao emissor
+
+    @property
+    def reason_text(self) -> str:
+        if self.reason is None:
+            return "com folga" if self.status == "allocated" else ""
+        return REASONS.get(self.reason, self.reason)
+
+
 @dataclass
 class AllocationResult:
     """Resultado completo da rodada de alocação."""
@@ -206,6 +252,37 @@ class AllocationResult:
     per_asset: dict[str, dict]   # {ticker: {allocated, remaining, n_clients, is_discrete}}
     config: AllocationConfig
     warnings: list[str] = field(default_factory=list)
+    diagnostics: list[ClientDiagnostic] = field(default_factory=list)
+
+    def diagnostics_dataframe(self):
+        """Um registro por par cliente × ativo, com status e motivo (requer pandas)."""
+        import pandas as pd
+        status_pt = {"allocated": "Alocado", "not_allocated": "Não alocado",
+                     "ineligible": "Inelegível"}
+        rows = [{
+            "Cliente": d.client_code,
+            "Ativo": d.ticker,
+            "Status": status_pt[d.status],
+            "Motivo": d.reason_text,
+            "Código": d.reason,
+            "Alocado (R$)": round(d.allocated_value, 2),
+            "Lote mínimo (R$)": None if d.min_value is None else round(d.min_value, 2),
+            "Máximo (R$)": None if d.max_value is None else round(d.max_value, 2),
+            "Caixa disponível (R$)": round(d.cash_available, 2),
+            "Posição existente (R$)": round(d.existing_value, 2),
+            "Emissor existente (R$)": round(d.existing_issuer_value, 2),
+        } for d in self.diagnostics]
+        return pd.DataFrame(rows)
+
+    def reason_counts(self) -> dict[str, dict[str, int]]:
+        """{ticker: {código: n}} dos pares não alocados ou inelegíveis."""
+        counts: dict[str, dict[str, int]] = {}
+        for d in self.diagnostics:
+            if d.status == "allocated":
+                continue
+            per = counts.setdefault(d.ticker, {})
+            per[d.reason] = per.get(d.reason, 0) + 1
+        return counts
 
     def to_dataframe(self):
         """Converte para pandas DataFrame (requer pandas instalado)."""
@@ -246,13 +323,18 @@ class AllocationResult:
             lines.append(f"    Restante : {info['remaining_units']} {unit_label}"
                          f" / R${info['remaining_value']:,.2f}")
             lines.append(f"    Clientes : {info['n_clients']}")
+            fora = self.reason_counts().get(ticker, {})
+            if fora:
+                lines.append(f"    Sem alocação ({sum(fora.values())}):")
+                for code, n in sorted(fora.items(), key=lambda kv: (-kv[1], kv[0] or "")):
+                    lines.append(f"      {n:>4}  {REASONS.get(code, code)}")
         lines.append("")
         col_label = "Cotas/R$"
         lines.append(f"{'Cliente':<8}  {'Ativo':<14}  {col_label:>8}  "
                      f"{'Valor R$':>12}  {'%PL':>6}  {'Cx após':>8}")
         lines.append("-" * 64)
         for a in sorted(self.allocations, key=lambda x: (x.ticker, x.client_code)):
-            units_str = f"{int(a.units)}" if isinstance(a.units, float) and a.units == int(a.units) else f"{a.units:.2f}"
+            units_str = f"{int(a.units)}" if float(a.units).is_integer() else f"{a.units:.2f}"
             lines.append(f"{a.client_code:<8}  {a.ticker:<14}  {units_str:>6}  "
                          f"R${a.value:>10,.2f}  {a.pct_pl*100:>5.2f}%  "
                          f"{a.cash_pct_after*100:>7.1f}%")
@@ -305,7 +387,7 @@ class AllocationEngine:
             raw = self._topup(clients, assets, raw, eligibility)
 
         # 4. Montar resultado
-        return self._build_result(clients, assets, raw, warnings)
+        return self._build_result(clients, assets, raw, warnings, eligibility)
 
     # ------------------------------------------------------------------
     # Eligibility
@@ -349,7 +431,13 @@ class AllocationEngine:
         assets: list[Asset],
     ) -> dict[tuple[str, str], dict]:
         """
-        Retorna {(client_code, ticker): {min_units, max_units, min_val, max_val, eligible}}
+        Faixa válida de cada par cliente × ativo, considerado isoladamente.
+
+        Retorna {(client_code, ticker): {eligible, reason, min_units, max_units,
+        min_val, max_val, cash_available, ...}}. ``reason`` é um código de
+        ``REASONS`` quando o par é inelegível. O mínimo é ``min_pct`` do PL menos a
+        posição existente, e nunca menos que uma cota (discreto) ou um centavo
+        (contínuo); com ``min_pct = 0``, isso permite alocar qualquer lote.
         """
         cfg = self.config
         result = {}
@@ -357,83 +445,85 @@ class AllocationEngine:
         for client in clients:
             for asset in assets:
                 pl = client.pl
-                existing = client.existing_positions.get(asset.ticker, 0.0) \
-                    if cfg.consider_existing else 0.0
-                existing_pct = existing / pl if pl > 0 else 0.0
+                existing = client.existing_positions.get(asset.ticker, 0.0)                     if cfg.consider_existing else 0.0
+                existing_issuer = client.existing_by_issuer.get(asset.issuer, 0.0)                     if asset.issuer else 0.0
+                max_spend = client.cash - cfg.min_cash_pct_after * pl
+                base = {
+                    "eligible": False,
+                    "existing": existing,
+                    "existing_pct": existing / pl if pl > 0 else 0.0,
+                    "existing_issuer": existing_issuer,
+                    "cash_available": max_spend,
+                    "issuer": asset.issuer,
+                }
+                key = (client.code, asset.ticker)
 
-                # Gap = quanto ainda pode alocar até atingir min_pct (e até max_pct)
-                target_min_val = max(0.0, cfg.min_pct * pl - existing)
-                target_max_val = max(0.0, cfg.max_pct * pl - existing)
+                def ineligible(reason: str, **extra) -> None:
+                    result[key] = {**base, "reason": reason, **extra}
 
-                if cfg.max_issuer_pct is not None:
-                    if not asset.issuer:
-                        if cfg.issuer_unknown_policy == "block":
-                            result[(client.code, asset.ticker)] = {
-                                "eligible": False,
-                                "reason": "emissor desconhecido",
-                            }
-                            continue
-                    else:
-                        existing_issuer = client.existing_by_issuer.get(asset.issuer, 0.0)
-                        target_max_issuer = max(
-                            0.0, cfg.max_issuer_pct * pl - existing_issuer
-                        )
-                        target_max_val = min(target_max_val, target_max_issuer)
-
-                if target_max_val <= 0:
-                    reason = "posição existente já >= max_pct"
-                    if cfg.max_issuer_pct is not None and asset.issuer:
-                        existing_issuer = client.existing_by_issuer.get(asset.issuer, 0.0)
-                        if existing_issuer >= cfg.max_issuer_pct * pl:
-                            reason = "exposição ao emissor já >= max_issuer_pct"
-                    result[(client.code, asset.ticker)] = {"eligible": False,
-                        "reason": reason}
+                issuer_cap_on = cfg.max_issuer_pct is not None and bool(asset.issuer)
+                if (cfg.max_issuer_pct is not None and not asset.issuer
+                        and cfg.issuer_unknown_policy == "block"):
+                    ineligible("issuer_unknown")
+                    continue
+                if existing >= cfg.max_pct * pl:
+                    ineligible("existing_at_max")
+                    continue
+                if issuer_cap_on and existing_issuer >= cfg.max_issuer_pct * pl:
+                    ineligible("issuer_at_cap")
+                    continue
+                if existing > 0 and existing >= cfg.min_pct * pl:
+                    ineligible("existing_in_range")
                     continue
 
+                target_min_val = cfg.min_pct * pl - existing
+                target_max_val = cfg.max_pct * pl - existing
+                issuer_headroom = None
+                if issuer_cap_on:
+                    issuer_headroom = cfg.max_issuer_pct * pl - existing_issuer
+                    target_max_val = min(target_max_val, issuer_headroom)
+
                 if asset.is_discrete:
-                    min_u = math.ceil(target_min_val / asset.unit_price)
-                    max_u = math.floor(target_max_val / asset.unit_price)
-                    eligible = min_u >= 1 and min_u <= max_u
+                    min_u = max(1, math.ceil(target_min_val / asset.unit_price - 1e-9))
+                    max_u = math.floor(target_max_val / asset.unit_price + 1e-9)
                     min_v = min_u * asset.unit_price
                     max_v = max_u * asset.unit_price
                 else:
-                    # Contínuo: qualquer valor no range é válido
-                    min_u = target_min_val
+                    min_u = max(0.01, target_min_val)
                     max_u = target_max_val
-                    min_v = min_u
-                    max_v = max_u
-                    eligible = min_v > 0
+                    min_v, max_v = min_u, max_u
 
-                # Verificar cash
-                max_spend = client.cash - cfg.min_cash_pct_after * pl
+                if min_u > max_u:
+                    by_issuer = issuer_headroom is not None and issuer_headroom < min_v
+                    ineligible(
+                        "issuer_headroom_below_min" if by_issuer else "lot_too_large",
+                        min_units=min_u, max_units=max_u, min_val=min_v, max_val=max_v,
+                    )
+                    continue
+
                 if max_spend < min_v:
-                    result[(client.code, asset.ticker)] = {
-                        "eligible": False,
-                        "reason": f"caixa insuficiente (disp R${max_spend:,.0f} < mín R${min_v:,.0f})",
-                        "min_units": min_u, "max_units": max_u,
-                        "cash_available": max_spend,
-                    }
+                    ineligible(
+                        "insufficient_cash",
+                        min_units=min_u, max_units=max_u, min_val=min_v, max_val=max_v,
+                    )
                     continue
 
                 # Limitar max pela disponibilidade de caixa
                 if asset.is_discrete:
-                    max_u_cash = math.floor(max_spend / asset.unit_price)
-                    max_u = min(max_u, max_u_cash)
+                    max_u = min(max_u, math.floor(max_spend / asset.unit_price))
                     max_v = max_u * asset.unit_price
                 else:
                     max_u = min(max_u, max_spend)
                     max_v = max_u
 
-                result[(client.code, asset.ticker)] = {
-                    "eligible": eligible,
+                result[key] = {
+                    **base,
+                    "eligible": True,
+                    "reason": None,
                     "min_units": min_u,
                     "max_units": max_u,
                     "min_val": min_v,
                     "max_val": max_v,
-                    "cash_available": max_spend,
-                    "existing": existing,
-                    "existing_pct": existing_pct,
-                    "issuer": asset.issuer,
                 }
 
         return result
@@ -750,6 +840,7 @@ class AllocationEngine:
         assets: list[Asset],
         assignment: dict[tuple[str, str], float],
         warnings: Optional[list[str]] = None,
+        eligibility: Optional[dict] = None,
     ) -> AllocationResult:
         cfg = self.config
         pl_map = {c.code: c.pl for c in clients}
@@ -839,6 +930,10 @@ class AllocationEngine:
                 "is_discrete": asset.is_discrete,
             }
 
+        diagnostics = self._build_diagnostics(
+            clients, assets, eligibility or {}, allocations, spend, issuer_round, remaining,
+        )
+
         return AllocationResult(
             allocations=allocations,
             unique_clients=len(set(cod for cod, _ in assignment)),
@@ -846,4 +941,60 @@ class AllocationEngine:
             per_asset=per_asset,
             config=cfg,
             warnings=warnings or [],
+            diagnostics=diagnostics,
         )
+
+    def _build_diagnostics(
+        self,
+        clients: list[Client],
+        assets: list[Asset],
+        eligibility: dict,
+        allocations: list[ClientAllocation],
+        spend: dict[str, float],
+        issuer_round: dict[tuple[str, str], float],
+        remaining: dict[str, float],
+    ) -> list[ClientDiagnostic]:
+        """Um diagnóstico por par cliente × ativo, na ordem dos clientes e ativos."""
+        cfg = self.config
+        by_pair = {(a.client_code, a.ticker): a for a in allocations}
+        out: list[ClientDiagnostic] = []
+        for client in clients:
+            avail0 = client.cash - cfg.min_cash_pct_after * client.pl
+            for asset in assets:
+                key = (client.code, asset.ticker)
+                e = eligibility.get(key, {})
+                alloc = by_pair.get(key)
+                min_v = e.get("min_val")
+                if alloc is not None:
+                    status, reason = "allocated", alloc.binding_constraint
+                elif not e.get("eligible"):
+                    status, reason = "ineligible", e.get("reason")
+                else:
+                    status = "not_allocated"
+                    cash_left = avail0 - spend.get(client.code, 0.0)
+                    headroom = None
+                    if cfg.max_issuer_pct is not None and asset.issuer:
+                        headroom = (cfg.max_issuer_pct * client.pl
+                                    - e.get("existing_issuer", 0.0)
+                                    - issuer_round.get((client.code, asset.issuer), 0.0))
+                    if asset.value_for(remaining[asset.ticker]) < min_v - 1e-6:
+                        reason = "offer_exhausted"
+                    elif cash_left < min_v - 1e-6:
+                        reason = "cash_used_in_round"
+                    elif headroom is not None and headroom < min_v - 1e-6:
+                        reason = "issuer_used_in_round"
+                    else:
+                        reason = "not_selected"
+                out.append(ClientDiagnostic(
+                    client_code=client.code,
+                    ticker=asset.ticker,
+                    status=status,
+                    reason=reason,
+                    allocated_value=alloc.value if alloc is not None else 0.0,
+                    min_value=min_v,
+                    max_value=e.get("max_val"),
+                    cash_available=e.get("cash_available", avail0),
+                    existing_value=e.get("existing", 0.0),
+                    existing_issuer_value=e.get("existing_issuer", 0.0),
+                ))
+        return out
