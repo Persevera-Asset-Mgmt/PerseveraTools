@@ -78,6 +78,13 @@ def load_snapshot(
                     existing_by_issuer.get(key, 0.0) + info.get("saldo_brl", 0.0)
                 )
 
+        # Gap até a meta de cada classe (targets_e_gaps), em fração do PL
+        class_gaps: dict[str, float] = {}
+        for classe, info in d.get("targets_e_gaps", {}).items():
+            gap_pp = (info or {}).get("gap_pp")
+            if gap_pp is not None:
+                class_gaps[classe] = gap_pp / 100
+
         clients.append(Client(
             code=cod,
             pl=pl,
@@ -85,6 +92,7 @@ def load_snapshot(
             existing_positions=existing,
             existing_by_issuer=existing_by_issuer,
             officer=officer,
+            class_gaps=class_gaps,
         ))
 
     return clients

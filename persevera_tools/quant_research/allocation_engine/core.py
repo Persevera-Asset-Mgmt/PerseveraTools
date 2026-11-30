@@ -18,11 +18,17 @@ Objetivo configurável:
 - 'max_volume': maximiza volume total alocado (dentro das restrições)
 
 A atribuição é um problema de programação inteira mista (MILP), resolvido pelo
-HiGHS via ``scipy.optimize.milp`` em dois estágios lexicográficos:
-- max_clients: 1) máximo de clientes únicos; 2) com esse número fixo, máximo de
-  volume, cada par cliente × ativo no seu lote mínimo. O top-up distribui o resto.
+HiGHS via ``scipy.optimize.milp`` em estágios lexicográficos (cada um com os
+anteriores fixados por restrição):
+- max_clients: 1) máximo de clientes únicos; 2) critério de desempate, cada par
+  cliente × ativo no seu lote mínimo. O top-up distribui o resto.
 - max_volume: 1) máximo de volume, cada par entre o mínimo e o máximo;
-  2) com esse volume fixo, máximo de clientes únicos.
+  2) máximo de clientes únicos; 3) critério de desempate.
+
+O critério de desempate (``AllocationConfig.tiebreak``) decide entre soluções
+empatadas no objetivo principal: 'class_gap' (carteiras mais abaixo da meta da
+classe do ativo), 'idle_cash' (mais caixa ocioso), 'officer_balance' (espalha
+entre officers) ou 'volume' (maior volume).
 """
 
 from __future__ import annotations
@@ -38,9 +44,13 @@ from scipy.sparse import coo_matrix
 # Quanto o estágio 2 pode perder do volume ótimo do estágio 1 (R$): só a folga
 # numérica do solver, abaixo de um centavo.
 _VOLUME_TOL = 0.005
-# Gap relativo aceito no desempate: 0,1% do volume (max_clients) ou, no
-# max_volume, menos de um cliente para universos de até mil clientes.
+# Gap relativo aceito no estágio do critério de desempate (ou do volume no
+# lote mínimo, com tiebreak='volume'). Contagens de clientes usam 0,999/n.
 _TIEBREAK_GAP = 1e-3
+
+TIEBREAKS = ("class_gap", "idle_cash", "officer_balance", "volume")
+# Peso total do volume quando ele só separa empates do critério escolhido.
+_VOLUME_EPS = 1e-3
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +88,7 @@ class Asset:
     unit_price: Optional[float] = None   # None → contínuo
     total_value: Optional[float] = None  # obrigatório se contínuo
     issuer: Optional[str] = None         # emissor; chave compatível com o snapshot
+    asset_class: Optional[str] = None    # classe da política (desempate 'class_gap')
 
     def __post_init__(self):
         if self.issuer is not None:
@@ -112,7 +123,10 @@ class Client:
     existing_by_issuer: dict {emissor: valor_atual_em_brl}
         Exposição agregada em RF por emissor (concentracao_emissores_rf).
 
-    officer: nome do assessor/officer (opcional, para filtros externos).
+    officer: nome do assessor/officer (filtros e desempate 'officer_balance').
+
+    class_gaps: dict {classe: meta - atual}, em fração do PL (targets_e_gaps do
+        snapshot). Usado no desempate 'class_gap'.
     """
     code: str
     pl: float
@@ -120,6 +134,8 @@ class Client:
     existing_positions: dict[str, float] = field(default_factory=dict)
     existing_by_issuer: dict[str, float] = field(default_factory=dict)
     officer: Optional[str] = None
+    # {classe: meta - atual, em fração do PL}; positivo = abaixo da meta
+    class_gaps: dict[str, float] = field(default_factory=dict)
 
     @property
     def cash_pct(self) -> float:
@@ -140,8 +156,13 @@ class AllocationConfig:
     issuer_unknown_policy: str = "warn_allow"  # 'warn_allow' | 'block'
     time_limit_s: float = 60.0           # limite do solver no objetivo principal
     tiebreak_time_limit_s: float = 15.0  # limite no desempate (2º estágio)
+    tiebreak: str = "class_gap"       # ver TIEBREAKS
 
     def __post_init__(self):
+        if self.tiebreak not in TIEBREAKS:
+            raise ValueError(
+                f"tiebreak deve ser um de {TIEBREAKS}, recebido: '{self.tiebreak}'"
+            )
         for name in ("time_limit_s", "tiebreak_time_limit_s"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} deve ser > 0, recebido: {getattr(self, name)}")
@@ -395,6 +416,13 @@ class AllocationEngine:
 
     def _collect_warnings(self, assets: list[Asset]) -> list[str]:
         warnings: list[str] = []
+        if self.config.tiebreak == "class_gap":
+            sem_classe = [a.ticker for a in assets if not a.asset_class]
+            if sem_classe:
+                warnings.append(
+                    "Desempate por gap da classe: sem classe para "
+                    + ", ".join(sem_classe) + "; nesses ativos o desempate é por volume."
+                )
         if self.config.max_issuer_pct is None:
             return warnings
         for asset in assets:
@@ -539,7 +567,7 @@ class AllocationEngine:
         eligibility: dict,
     ) -> tuple[dict[tuple[str, str], float], list[str]]:
         """
-        Atribui ativos a clientes resolvendo um MILP em dois estágios.
+        Atribui ativos a clientes resolvendo um MILP em estágios lexicográficos.
 
         Variáveis, por par elegível p = (cliente, ativo):
             y_p ∈ {0, 1}  o cliente recebe o ativo
@@ -645,35 +673,91 @@ class AllocationEngine:
             headroom = self._issuer_headroom(clients[i], assets[pairs[ps[0]][1]])
             add_row([value(p) for p in ps], -np.inf, headroom)
 
+        # officer_balance: t = menor fração de clientes elegíveis atendidos entre
+        # os officers (Σ z_c do officer ≥ n_o · t). Precisa de 2 officers ou mais.
+        # As restrições entram só no estágio do critério.
+        t_col = None
+        officer_groups: list[list[int]] = []
+        if cfg.tiebreak == "officer_balance":
+            groups: dict[str, list[int]] = {}
+            for i in by_client:
+                if clients[i].officer:
+                    groups.setdefault(str(clients[i].officer), []).append(i)
+            if len(groups) >= 2:
+                officer_groups = list(groups.values())
+                t_col = n_var
+                n_var += 1
+
         integrality = np.ones(n_var)
         upper = np.ones(n_var)
-        upper[z0:] = [1.0 if i in by_client else 0.0 for i in range(n_c)]
+        upper[z0:z0 + n_c] = [1.0 if i in by_client else 0.0 for i in range(n_c)]
         if volume_mode:
             upper[x0:x0 + n_p] = max_u
+        if t_col is not None:
+            integrality[t_col] = 0
         bounds = Bounds(np.zeros(n_var), upper)
 
+        officer_lc = None
+        if t_col is not None:
+            o_rows, o_cols, o_vals = [], [], []
+            for r, members in enumerate(officer_groups):
+                for i in members:
+                    o_rows.append(r)
+                    o_cols.append(z0 + i)
+                    o_vals.append(1.0)
+                o_rows.append(r)
+                o_cols.append(t_col)
+                o_vals.append(-float(len(members)))
+            officer_lc = LinearConstraint(
+                coo_matrix((o_vals, (o_rows, o_cols)),
+                           shape=(len(officer_groups), n_var)).tocsr(),
+                0.0, np.inf,
+            )
+
+        def fix_t(x: np.ndarray) -> np.ndarray:
+            """t de uma solução recalculado pelos z (fora do estágio do critério,
+            o solver deixa t livre)."""
+            if t_col is None:
+                return x
+            x = x.copy()
+            x[t_col] = min(sum(x[z0 + i] for i in g) / len(g) for g in officer_groups)
+            return x
+
         obj_clients = np.zeros(n_var)
-        obj_clients[z0:] = 1.0
+        obj_clients[z0:z0 + n_c] = 1.0
         obj_volume = np.zeros(n_var)
         for p in range(n_p):
             col, coef = value(p)
             obj_volume[col] = coef
 
-        first, second = (
-            (obj_volume, obj_clients) if volume_mode else (obj_clients, obj_volume)
+        criterion = self._tiebreak_criterion(
+            clients, assets, pairs, min_u * price, n_var, y0, t_col,
         )
+        if criterion is not None and not volume_mode:
+            # volume no mínimo, com peso total ≤ _VOLUME_EPS, separa empates do critério
+            vmin = min_u * price
+            criterion = criterion.copy()
+            criterion[y0:y0 + n_p] += _VOLUME_EPS * vmin / (vmin.max() * n_p)
+
+        # Estágios lexicográficos: (objetivo, limite de tempo, gap, tipo). Contagem
+        # de clientes é inteira: gap relativo < 1/n já prova o ótimo.
+        count_gap = 0.999 / max(1, len(by_client))
+        tb_time = cfg.tiebreak_time_limit_s
+        if volume_mode:
+            stages = [(obj_volume, cfg.time_limit_s, 1e-9, "volume"),
+                      (obj_clients, tb_time, count_gap, "clients")]
+        else:
+            stages = [(obj_clients, cfg.time_limit_s, count_gap, "clients")]
+            if criterion is None:
+                stages.append((obj_volume, tb_time, _TIEBREAK_GAP, "tiebreak"))
+        if criterion is not None:
+            stages.append((criterion, tb_time, _TIEBREAK_GAP, "tiebreak"))
+
         warnings: list[str] = []
 
-        def solve(
-            objective: np.ndarray,
-            time_limit: float,
-            gap: float,
-            extra: Optional[LinearConstraint] = None,
-        ):
+        def solve(objective, time_limit, gap, extra):
             a_mat = coo_matrix((vals, (rows, cols)), shape=(len(lb), n_var)).tocsr()
-            constraints = [LinearConstraint(a_mat, np.array(lb), np.array(ub))]
-            if extra is not None:
-                constraints.append(extra)
+            constraints = [LinearConstraint(a_mat, np.array(lb), np.array(ub)), *extra]
             res = milp(
                 -objective,
                 integrality=integrality,
@@ -683,33 +767,37 @@ class AllocationEngine:
             )
             return res if res.x is not None else None
 
-        res1 = solve(first, cfg.time_limit_s, 1e-9)
-        if res1 is None:
-            warnings.append("Solver não encontrou solução; nenhuma alocação gerada.")
-            return {}, warnings
-        if res1.status != 0:
-            goal = "volume" if volume_mode else "número de clientes"
-            warnings.append(
-                f"Solver atingiu o limite de {cfg.time_limit_s:g}s sem provar o "
-                f"{goal} ótimo; usada a melhor solução encontrada."
-            )
-        best = float(first @ res1.x)
-        floor = best - _VOLUME_TOL if volume_mode else round(best) - 0.5
-        # O desempate não precisa de prova de ótimo: a restrição garante o
-        # resultado do estágio 1, e o tempo esgotado só deixa o desempate parcial.
-        res2 = solve(
-            second,
-            cfg.tiebreak_time_limit_s,
-            _TIEBREAK_GAP,
-            LinearConstraint(first.reshape(1, -1), floor, np.inf),
-        )
-        sol = res1.x
-        if (
-            res2 is not None
-            and float(first @ res2.x) >= floor - 1e-9
-            and float(second @ res2.x) > float(second @ res1.x)
-        ):
-            sol = res2.x
+        # O primeiro estágio define o resultado; os seguintes só desempatam, com
+        # os anteriores fixados por restrição. Um estágio de desempate que não
+        # termina a tempo, ou não melhora, mantém a solução anterior.
+        floors: list[tuple[np.ndarray, float]] = []
+        sol = None
+        for k, (obj, time_limit, gap, kind) in enumerate(stages):
+            extra = [LinearConstraint(v.reshape(1, -1), fl, np.inf) for v, fl in floors]
+            if kind == "tiebreak" and officer_lc is not None and obj is criterion:
+                extra.append(officer_lc)
+            res = solve(obj, time_limit, gap, extra)
+            if k == 0:
+                if res is None:
+                    warnings.append("Solver não encontrou solução; nenhuma alocação gerada.")
+                    return {}, warnings
+                if res.status != 0:
+                    goal = "volume" if volume_mode else "número de clientes"
+                    warnings.append(
+                        f"Solver atingiu o limite de {cfg.time_limit_s:g}s sem provar o "
+                        f"{goal} ótimo; usada a melhor solução encontrada."
+                    )
+                sol = fix_t(res.x)
+            elif res is not None:
+                cand = fix_t(res.x)
+                if (all(float(v @ cand) >= fl - 1e-9 for v, fl in floors)
+                        and float(obj @ cand) > float(obj @ sol) + 1e-12):
+                    sol = cand
+            val = float(obj @ sol)
+            if kind == "volume":
+                floors.append((obj, val - _VOLUME_TOL))
+            elif kind == "clients":
+                floors.append((obj, round(val) - 0.5))
 
         assignment: dict[tuple[str, str], float] = {}
         for p, (i, j, _, _) in enumerate(pairs):
@@ -719,6 +807,46 @@ class AllocationEngine:
             q = int(round(float(np.clip(sol[x0 + p], min_u[p], max_u[p]))))                 if volume_mode else int(min_u[p])
             assignment[(clients[i].code, a.ticker)] = q if a.is_discrete else q / 100
         return assignment, warnings
+
+    def _tiebreak_criterion(
+        self,
+        clients: list[Client],
+        assets: list[Asset],
+        pairs: list[tuple[int, int, int, int]],
+        min_value: np.ndarray,
+        n_var: int,
+        y0: int,
+        t_col: Optional[int],
+    ) -> Optional[np.ndarray]:
+        """
+        Vetor do critério de desempate sobre as variáveis do MILP, ou None para
+        'volume' (o objetivo de volume já é o desempate).
+
+        class_gap e idle_cash dão a cada par uma nota em [0, 1] (normalizada pelo
+        maior valor) aplicada a y_p; officer_balance maximiza t.
+        """
+        cfg = self.config
+        if cfg.tiebreak == "volume":
+            return None
+        crit = np.zeros(n_var)
+        if cfg.tiebreak == "officer_balance":
+            if t_col is None:
+                return None
+            crit[t_col] = 1.0
+            return crit
+        scores = np.zeros(len(pairs))
+        for p, (i, j, _, _) in enumerate(pairs):
+            c, a = clients[i], assets[j]
+            if cfg.tiebreak == "class_gap":
+                gap = c.class_gaps.get(a.asset_class, 0.0) if a.asset_class else 0.0
+                scores[p] = max(0.0, gap or 0.0)
+            else:  # idle_cash
+                avail = c.cash - cfg.min_cash_pct_after * c.pl
+                scores[p] = max(0.0, avail / c.pl) if c.pl > 0 else 0.0
+        if scores.max() <= 0:
+            return None
+        crit[y0:y0 + len(pairs)] = scores / scores.max()
+        return crit
 
     # ------------------------------------------------------------------
     # Top-up

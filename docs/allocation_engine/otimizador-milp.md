@@ -1,7 +1,8 @@
 # Otimizador de alocação de ofertas: busca gulosa → MILP
 
-- **Status:** Implementado (branch `feat/allocation-engine-milp`; testes no PR #57)
-- **Atualizado em:** 2026-11-30 (diagnóstico por cliente)
+- **Status:** Implementado (testes no PR #57, MILP no #58, diagnóstico no #59 e critério de
+  desempate no branch `feat/allocation-engine-desempate`; o Hub ainda não atualizou o pin)
+- **Atualizado em:** 2026-11-30 (diagnóstico por cliente e critério de desempate)
 
 O `allocation_engine` distribui uma oferta (CRA, CRI, debêntures, fundos) entre
 as carteiras administradas. O Hub o usa na página Otimizador de Alocação
@@ -44,24 +45,35 @@ que já era dependência).
   cliente ≤ caixa disponível; soma em R$ por cliente e emissor ≤ folga do
   emissor. Os limites de cada par (max_pct, posição existente, caixa e emissor
   isolados) continuam vindo de `_build_eligibility`.
-- **Objetivos lexicográficos, em dois estágios:**
-  - `max_clients`: 1) máximo de clientes únicos; 2) com esse número fixo, máximo
-    de volume com cada par no lote mínimo. O top-up distribui o resto, como
-    antes. No lote mínimo, `x = mín·y`: reduzir uma alocação ao mínimo não viola
-    nenhuma restrição, então o estágio 1 é exato só com `y`.
+- **Objetivos lexicográficos, em estágios:** cada estágio fixa o resultado
+  dos anteriores por restrição.
+  - `max_clients`: 1) máximo de clientes únicos; 2) critério de desempate
+    (seção "Critério de desempate"), com cada par no lote mínimo. O top-up
+    distribui o resto, como antes. No lote mínimo, `x = mín·y`: reduzir uma
+    alocação ao mínimo não viola nenhuma restrição, então o estágio 1 é exato
+    só com `y`.
   - `max_volume`: 1) máximo de volume; 2) com esse volume fixo (tolerância de
-    meio centavo), máximo de clientes únicos.
+    meio centavo), máximo de clientes únicos; 3) critério de desempate, exceto
+    com `tiebreak="volume"`.
 
 ## Tempo de execução
 
-O estágio 1 é rápido. O estágio 2 é só desempate e pode ser difícil de provar
-ótimo: no `max_clients`, ele é uma mochila múltipla com muitos empates. Por isso:
+O estágio 1 costuma ser rápido. Os estágios seguintes são só desempate e podem
+ser difíceis de provar ótimos: no `max_clients`, o desempate é uma mochila
+múltipla com muitos empates. Por isso:
 
-- **Estágio 1:** limite `time_limit_s` (60 s) e gap de 1e-9. Se o tempo
-  acabar, o resultado sai com aviso.
-- **Estágio 2:** limite `tiebreak_time_limit_s` (15 s) e gap relativo de 1e-3,
-  sem aviso. A restrição do estágio 1 garante o objetivo principal. Se o
-  estágio 2 não melhorar o desempate, fica a solução do estágio 1.
+- **Estágio 1:** limite `time_limit_s` (60 s). O gap é de 1e-9 para volume e
+  de 0,999/n para contagem de clientes (n = clientes com par elegível); como
+  a contagem é inteira, isso já prova o ótimo. Se o tempo acabar, o resultado
+  sai com aviso.
+- **Desempates:** cada estágio tem limite `tiebreak_time_limit_s` (15 s) e não
+  gera aviso. A contagem de clientes do `max_volume` usa o gap 0,999/n; o
+  critério usa gap relativo de 1e-3. As restrições dos estágios anteriores
+  garantem o objetivo principal. Um desempate que não termina a tempo, ou não
+  melhora, mantém a solução anterior.
+
+Tabela medida de novo em 2026-11-30, depois da troca para estágios, com o
+desempate padrão. Sem classe cadastrada, ele equivale a `volume`.
 
 Medição local com universos aleatórios. "Farta" e "escassa" são ofertas de
 50–3.000 cotas por ativo e um décimo disso; os tempos são o pior entre as duas.
@@ -93,9 +105,15 @@ clientes, contra 91 se o solver tivesse mais tempo.
 - **Top-up igualitário de fato:** a última cota indivisível vai para o maior PL.
 - **Coluna "Restrição" com novos valores:** `asset`, `issuer`, `cash`, `offer`
   ou vazio (há folga). `offer` é novo.
-- **`AllocationConfig` com dois campos novos:** `time_limit_s` e
-  `tiebreak_time_limit_s`. A interface pública não mudou. O Hub só recebe a
-  mudança quando atualizar o pin do `persevera-tools`.
+- **Campos novos, todos opcionais:** `AllocationConfig.time_limit_s`,
+  `tiebreak_time_limit_s` e `tiebreak`; `Asset.asset_class`;
+  `Client.class_gaps`. O resultado ganhou `diagnostics`. Nada do que o Hub
+  chama hoje mudou de assinatura.
+- **Aviso "sem classe" em toda rodada:** o desempate padrão é `class_gap`, e
+  o Hub ainda não envia a classe dos ativos. Até o Hub ser atualizado (ou
+  passar `tiebreak="volume"`), cada rodada mostra esse aviso e o desempate
+  continua por volume.
+- O Hub só recebe tudo isso quando atualizar o pin do `persevera-tools`.
 
 ## Diagnóstico por cliente (proposta E)
 
@@ -135,11 +153,61 @@ Junto com o diagnóstico, mudam dois pontos da elegibilidade:
 atualizado. Mostrar a tabela de `diagnostics_dataframe()` na tela exige
 mudança no Hub (rota e página do Otimizador de Alocação).
 
+## Critério de desempate (proposta B)
+
+O desempate do `max_clients` pelo volume no lote mínimo favorecia as
+carteiras de PL maior. Agora o critério é configurável em
+`AllocationConfig.tiebreak` (`TIEBREAKS`):
+
+- **`class_gap` (padrão):** prioriza as carteiras mais abaixo da meta da
+  política na classe do ativo. Usa `Asset.asset_class` e `Client.class_gaps`
+  (meta − atual, em fração do PL); `load_snapshot` preenche esse campo a
+  partir de `targets_e_gaps`. Carteira acima da meta conta como gap zero.
+  Ativo sem classe gera aviso e cai no desempate por volume.
+- **`idle_cash`:** prioriza a carteira com mais caixa acima do mínimo, em %
+  do PL.
+- **`officer_balance`:** maximiza a fração de clientes elegíveis atendidos
+  do officer menos atendido (max-min). Precisa de pelo menos dois officers
+  com clientes elegíveis; com menos que isso, cai no volume.
+- **`volume`:** o comportamento anterior.
+
+**Como entra no MILP:** como último estágio lexicográfico, com os anteriores
+fixados por restrição. O critério nunca muda o objetivo principal.
+- `class_gap` e `idle_cash` dão a cada par uma nota em [0, 1], normalizada
+  pelo maior valor.
+- **`max_clients`:** 1) clientes; 2) critério, mais o volume no lote mínimo
+  com peso total ≤ 0,001, só para separar empates do critério.
+- **`max_volume`:** 1) volume; 2) clientes; 3) critério. Na primeira versão
+  o critério entrava junto com os clientes no estágio 2, o problema ficava
+  mais difícil e, com o tempo esgotado, saíam até 2 clientes a menos. Com o
+  estágio próprio, o número de clientes é o mesmo do desempate por `volume`.
+- **Restrições de `officer_balance`:** entram só no estágio do critério.
+  Dentro do estágio 1, elas o deixavam 5 vezes mais lento.
+- **Gap da contagem de clientes:** é inteira, então o gap relativo passou a
+  0,999/n (n = clientes com par elegível), o que já prova o ótimo.
+
+**Tempo por critério** (150 ou 300 clientes, 8 officers, todos os ativos na
+mesma classe; pior entre oferta farta e escassa):
+
+| Clientes × ativos | class_gap | idle_cash | officer_balance | volume |
+|---|---|---|---|---|
+| 150 × 3 | ≤ 1 s | ≤ 1 s | ≤ 1,3 s | ≤ 0,4 s |
+| 150 × 10 | 15–16 s | 15–16 s | 2–16 s | 1–15 s |
+| 300 × 20 | 18–75 s | 18–75 s | 11–75 s | 9–75 s |
+
+Os 75 s do caso 300 × 20 com oferta farta vêm do estágio 1 do `max_clients`,
+com qualquer critério: 209 clientes elegíveis disputam ofertas que não cabem
+para todos no lote mínimo. O solver acha 169 clientes, mas o limite que prova
+é 170. A solução sai com o aviso de tempo e fica a no máximo um cliente do
+ótimo.
+
+**Hub:** para usar `class_gap`, o Hub precisa preencher `Asset.asset_class`
+(o `build_ticker_class_lookup` já existe) e `Client.class_gaps` no
+`clients_from_snapshot`, e oferecer o critério na tela. Até lá, o padrão
+gera o aviso "sem classe" e o desempate se comporta como antes.
+
 ## Em aberto
 
 - **Posição entre `min_pct` e `max_pct`:** a carteira continua inelegível (o
   gap até o mínimo é zero), mesmo havendo espaço até o máximo. Mudar é uma
   decisão de negócio.
-- **Critério de desempate:** volume no mínimo (`max_clients`) favorece
-  carteiras com lote mínimo maior. Alternativas: gap da meta da classe, caixa
-  sobrando, rodízio entre officers.
