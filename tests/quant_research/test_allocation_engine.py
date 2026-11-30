@@ -11,7 +11,7 @@ import time
 import pytest
 
 from persevera_tools.quant_research.allocation_engine import (
-    AllocationConfig, AllocationEngine, Asset, Client, load_snapshot, normalize_issuer)
+    REASONS, AllocationConfig, AllocationEngine, Asset, Client, load_snapshot, normalize_issuer)
 from persevera_tools.quant_research.allocation_engine.cli import _parse_asset
 
 PL = 1_000_000.0
@@ -501,3 +501,110 @@ def test_universo_grande_em_tempo_razoavel(objective):
     assert time.perf_counter() - t0 < 30
     assert r.unique_clients > 0
     assert not any(w.startswith("Solver") for w in r.warnings)
+
+
+# ── Diagnóstico por cliente ──────────────────────────────────────────────────
+
+def _diag(result) -> dict[tuple[str, str], tuple[str, str | None]]:
+    return {(d.client_code, d.ticker): (d.status, d.reason) for d in result.diagnostics}
+
+
+@pytest.mark.parametrize("client, asset, kw, reason", [
+    (Client("A", PL, 200_000), Asset("CRA", total_units=100, unit_price=1000.0),
+     dict(max_issuer_pct=0.05, issuer_unknown_policy="block"), "issuer_unknown"),
+    (Client("A", PL, 200_000, existing_positions={"CRA": 25_000}),
+     Asset("CRA", total_units=100, unit_price=1000.0), {}, "existing_at_max"),
+    (Client("A", PL, 200_000, existing_by_issuer={"BMG": 50_000}),
+     Asset("CRA", total_units=100, unit_price=1000.0, issuer="BMG"),
+     dict(max_issuer_pct=0.05), "issuer_at_cap"),
+    (Client("A", PL, 200_000, existing_positions={"CRA": 16_000}),
+     Asset("CRA", total_units=100, unit_price=1000.0), {}, "existing_in_range"),
+    (Client("A", PL, 200_000, existing_by_issuer={"BMG": 40_000}),
+     Asset("CRA", total_units=100, unit_price=1000.0, issuer="BMG"),
+     dict(max_issuer_pct=0.05), "issuer_headroom_below_min"),
+    (Client("A", PL, 200_000), Asset("CRA", total_units=10, unit_price=12_000.0), {},
+     "lot_too_large"),
+    (Client("A", PL, 60_000), Asset("CRA", total_units=100, unit_price=1000.0), {},
+     "insufficient_cash"),
+    (Client("A", PL, 200_000, existing_by_issuer={"BMG": 40_000}),
+     Asset("FUNDO", total_value=100_000.0, issuer="BMG"),
+     dict(max_issuer_pct=0.05), "issuer_headroom_below_min"),
+])
+def test_diagnostico_inelegivel(client, asset, kw, reason):
+    r = _run([client], [asset], **kw)
+    assert r.allocations == []
+    assert _diag(r) == {(client.code, asset.ticker): ("ineligible", reason)}
+    assert r.diagnostics[0].reason_text == REASONS[reason]
+
+
+def test_diagnostico_oferta_esgotada():
+    r = _run(_clients(2), [Asset("CRA", total_units=15, unit_price=1000.0)])
+    assert sorted(_diag(r).values()) == [("allocated", "offer"),
+                                         ("not_allocated", "offer_exhausted")]
+
+
+def test_diagnostico_caixa_usado_na_rodada():
+    # disponível 25.000: cabe X ou Y (mínimo 15.000 cada), não os dois
+    c = Client("A", PL, 75_000)
+    r = _run([c], [Asset("X", total_units=15, unit_price=1000.0),
+                   Asset("Y", total_units=15, unit_price=1000.0)])
+    assert sorted(_diag(r).values()) == [("allocated", "offer"),
+                                         ("not_allocated", "cash_used_in_round")]
+
+
+def test_diagnostico_emissor_usado_na_rodada():
+    c = Client("A", PL, 300_000, existing_by_issuer={"BMG": 30_000})
+    r = _run([c], [Asset("X", total_units=20, unit_price=1000.0, issuer="BMG"),
+                   Asset("Y", total_units=20, unit_price=1000.0, issuer="BMG")],
+             max_issuer_pct=0.05)
+    assert sorted(_diag(r).values()) == [("allocated", "asset"),
+                                         ("not_allocated", "issuer_used_in_round")]
+
+
+def test_diagnostico_alocado_com_folga():
+    r = _run([Client("A", PL, 200_000)], [Asset("CRA", total_units=100, unit_price=1000.0)],
+             topup=False)
+    d = r.diagnostics[0]
+    assert (d.status, d.reason, d.reason_text) == ("allocated", None, "com folga")
+    assert d.allocated_value == 15_000
+    assert (d.min_value, d.max_value) == (15_000, 20_000)
+    assert d.cash_available == pytest.approx(150_000)
+
+
+def test_diagnostico_tabela_contagem_e_resumo():
+    clients = [Client("A", PL, 200_000), Client("B", PL, 60_000),
+               Client("C", PL, 200_000, existing_positions={"CRA": 25_000})]
+    r = _run(clients, [Asset("CRA", total_units=100, unit_price=1000.0)])
+    assert len(r.diagnostics) == 3
+    assert r.reason_counts() == {"CRA": {"insufficient_cash": 1, "existing_at_max": 1}}
+    df = r.diagnostics_dataframe()
+    assert list(df["Status"]) == ["Alocado", "Inelegível", "Inelegível"]
+    assert list(df["Código"]) == ["asset", "insufficient_cash", "existing_at_max"]
+    texto = r.summary()
+    assert "Sem alocação (2):" in texto
+    assert REASONS["insufficient_cash"] in texto
+
+
+def test_min_pct_zero_aloca_a_partir_de_uma_cota():
+    r = _run(_clients(3), [Asset("CRA", total_units=3, unit_price=1000.0)],
+             min_pct=0.0, topup=False)
+    assert _by_key(r) == {(f"C0{i}", "CRA"): 1 for i in range(3)}
+
+
+@pytest.mark.parametrize("seed", range(40))
+@pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
+@pytest.mark.parametrize("topup", [True, False])
+def test_diagnostico_consistente(seed, objective, topup):
+    clients, assets = _universo(seed)
+    r = _run(clients, assets, objective=objective, topup=topup, max_issuer_pct=0.05)
+    assert len(r.diagnostics) == len(clients) * len(assets)
+    alocados = {(a.client_code, a.ticker) for a in r.allocations}
+    for d in r.diagnostics:
+        assert (d.status == "allocated") == ((d.client_code, d.ticker) in alocados)
+        if d.status == "ineligible":
+            assert d.reason in REASONS
+        if d.status == "not_allocated":
+            # com o ótimo, um par elegível só fica de fora se a rodada usou o que ele
+            # precisava (oferta, caixa ou emissor)
+            assert d.reason in ("offer_exhausted", "cash_used_in_round",
+                                "issuer_used_in_round")
