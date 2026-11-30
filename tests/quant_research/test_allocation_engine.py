@@ -1,11 +1,12 @@
 """Motor de alocação de ofertas (allocation_engine): restrições, objetivos, top-up,
 loader do snapshot e CLI. Offline.
 
-Os testes ``xfail(strict=True)`` descrevem bugs conhecidos: passam a falhar (XPASS)
-quando o bug é corrigido, e aí o marcador sai.
+A seção "Regressões" cobre bugs do motor guloso anterior ao MILP.
 """
+import itertools
 import json
 import random
+import time
 
 import pytest
 
@@ -63,6 +64,8 @@ def test_asset_continuo_exige_valor_total():
     dict(topup_method="outro"),
     dict(max_issuer_pct=1.1),
     dict(issuer_unknown_policy="outro"),
+    dict(time_limit_s=0),
+    dict(tiebreak_time_limit_s=-1),
 ])
 def test_config_invalida(kw):
     with pytest.raises(ValueError):
@@ -203,11 +206,25 @@ def test_max_clients_combina_dois_ativos():
     assert r.total_value_allocated == pytest.approx(45_000)
 
 
-def test_max_volume_prioriza_quem_comporta_mais():
+def test_max_volume_coloca_a_oferta_inteira_e_desempata_por_clientes():
     clients = [Client("P", PL, 200_000), Client("G", 5 * PL, 1_000_000)]
     r = _run(clients, [Asset("CRA", total_units=100, unit_price=1000.0)], objective="max_volume")
-    # G comporta até 100.000 (2% de 5 mi) e fica com a oferta inteira
-    assert _by_key(r) == {("G", "CRA"): 100}
+    # G sozinho comporta a oferta inteira (2% de 5 mi); com o mesmo volume, o
+    # segundo estágio prefere dois clientes
+    assert r.total_value_allocated == pytest.approx(100_000)
+    assert r.unique_clients == 2
+    assert _by_key(r)[("P", "CRA")] >= 15
+
+
+def test_max_volume_supera_o_guloso():
+    # O guloso dava X a A (empate na folga), A ficava sem caixa para Y e o volume
+    # parava em 35.000. O ótimo é X para B e Y para os dois.
+    clients = [Client("A", PL, 70_000), Client("B", PL, 85_000)]
+    assets = [Asset("X", total_units=15, unit_price=1000.0),
+              Asset("Y", total_units=40, unit_price=1000.0)]
+    r = _run(clients, assets, objective="max_volume", topup=False)
+    assert r.total_value_allocated == pytest.approx(55_000)
+    assert _by_key(r) == {("A", "Y"): 20, ("B", "X"): 15, ("B", "Y"): 20}
 
 
 def test_ativo_continuo_aloca_valor_livre():
@@ -235,12 +252,10 @@ def test_topup_proporcional_ao_pl():
 
 
 def test_topup_igualitario():
-    """Sobram 9 cotas. A cota de cada cliente sai do remanescente já reduzido pelos
-    anteriores na mesma volta (A: 9/2 → 4; B: 5/2 → 2; ...), então o resultado
-    depende da ordem e não é exatamente igual. Registra o comportamento atual."""
+    """Sobram 9 cotas: 4 para cada um e a última para o maior PL."""
     clients = [Client("A", PL, 200_000), Client("B", 2 * PL, 400_000)]
     r = _run(clients, [Asset("CRA", total_units=54, unit_price=1000.0)], topup_method="equal")
-    assert _by_key(r) == {("A", "CRA"): 20, ("B", "CRA"): 34}
+    assert _by_key(r) == {("A", "CRA"): 19, ("B", "CRA"): 35}
 
 
 def test_topup_respeita_teto_e_nao_cria_cliente_novo():
@@ -389,18 +404,15 @@ def test_parse_asset_cli():
             _parse_asset(ruim)
 
 
-# ── Bugs conhecidos ──────────────────────────────────────────────────────────
+# ── Regressões ──────────────────────────────────────────────────────────
 
-@pytest.mark.xfail(strict=True, reason="max_clients enumera no máximo 6 clientes no ativo principal")
-def test_bug_max_clients_limitado_a_seis():
+def test_max_clients_nao_para_em_seis():
     # 120 cotas, mínimo 15 → cabem 8 clientes
     r = _run(_clients(10), [Asset("CRA", total_units=120, unit_price=1000.0)], topup=False)
     assert r.unique_clients == 8
 
 
-@pytest.mark.xfail(strict=True, reason="top-up compara a folga do emissor (incremental) com a "
-                                       "posição total do cliente")
-def test_bug_topup_ignora_folga_do_emissor():
+def test_topup_usa_a_folga_do_emissor():
     # folga no emissor 20.000; X recebe 15 no mínimo e deveria subir para 20 no top-up
     c = Client("A", PL, 300_000, existing_by_issuer={"BMG": 30_000})
     assets = [Asset("X", total_units=20, unit_price=1000.0, issuer="BMG"),
@@ -409,8 +421,83 @@ def test_bug_topup_ignora_folga_do_emissor():
     assert sum(a.value for a in r.allocations) == pytest.approx(20_000)
 
 
-@pytest.mark.xfail(strict=True, reason="binding_constraint só é calculado com teto de emissor ligado")
-def test_bug_restricao_vazia_sem_teto_de_emissor():
+def test_restricao_ativa_sem_teto_de_emissor():
     r = _run([Client("A", PL, 200_000)], [Asset("CRA", total_units=50, unit_price=1000.0)])
     assert _by_key(r) == {("A", "CRA"): 20}
     assert r.allocations[0].binding_constraint == "asset"
+
+
+def test_continuo_em_centavos_inteiros():
+    # oferta com fração de centavo: o MILP trabalha em centavos e o top-up
+    # distribui o resto sem passar da oferta
+    r = _run(_clients(2), [Asset("FUNDO", total_value=35_000.567)])
+    assert r.per_asset["FUNDO"]["remaining_units"] >= -EPS
+    assert r.total_value_allocated == pytest.approx(35_000.567, abs=0.01)
+
+
+# ── Ótimo e desempenho ───────────────────────────────────────────────────────
+
+def _melhor_por_forca_bruta(clients, assets, cfg) -> int:
+    """Máximo de clientes únicos testando todos os subconjuntos de pares no mínimo."""
+    eng = AllocationEngine(cfg)
+    elig = eng._build_eligibility(clients, assets)
+    pares = [(c, a) for c in clients for a in assets
+             if elig.get((c.code, a.ticker), {}).get("eligible")]
+    melhor = 0
+    for mask in itertools.product((0, 1), repeat=len(pares)):
+        usados = [p for p, m in zip(pares, mask) if m]
+        gasto: dict[str, float] = {}
+        oferta: dict[str, float] = {}
+        emissor: dict[tuple[str, str], float] = {}
+        for c, a in usados:
+            u = elig[(c.code, a.ticker)]["min_units"]
+            v = a.value_for(u)
+            gasto[c.code] = gasto.get(c.code, 0.0) + v
+            oferta[a.ticker] = oferta.get(a.ticker, 0.0) + u
+            if a.issuer:
+                emissor[(c.code, a.issuer)] = emissor.get((c.code, a.issuer), 0.0) + v
+        cmap = {c.code: c for c in clients}
+        if any(cmap[k].cash - v < cfg.min_cash_pct_after * cmap[k].pl - EPS
+               for k, v in gasto.items()):
+            continue
+        if any(v > (a.total_units if a.is_discrete else a.total_value) + EPS
+               for a in assets for k, v in oferta.items() if k == a.ticker):
+            continue
+        if any(cmap[k].existing_by_issuer.get(i, 0.0) + v > cfg.max_issuer_pct * cmap[k].pl + EPS
+               for (k, i), v in emissor.items()):
+            continue
+        melhor = max(melhor, len({c.code for c, _ in usados}))
+    return melhor
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_max_clients_otimo_contra_forca_bruta(seed):
+    rng = random.Random(1000 + seed)
+    clients = [Client(f"K{i}", pl=PL, cash=rng.uniform(0.05, 0.10) * PL,
+                      existing_by_issuer={"BMG": rng.uniform(0, 0.04) * PL})
+               for i in range(rng.randint(3, 6))]
+    assets = [Asset(f"A{j}", total_units=rng.randint(15, 60), unit_price=1000.0,
+                    issuer=rng.choice(["BMG", None]))
+              for j in range(rng.randint(1, 2))]
+    cfg = AllocationConfig(max_issuer_pct=0.05, topup=False)
+    r = AllocationEngine(cfg).allocate(clients, assets)
+    assert r.unique_clients == _melhor_por_forca_bruta(clients, assets, cfg)
+
+
+@pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
+def test_universo_grande_em_tempo_razoavel(objective):
+    # O guloso antigo enumerava C(n, 6) subconjuntos e não terminava com 150.
+    rng = random.Random(7)
+    clients = []
+    for i in range(150):
+        pl = rng.uniform(3e5, 3e7)
+        clients.append(Client(f"K{i:03d}", pl, rng.uniform(0.0, 0.25) * pl,
+                              existing_by_issuer={"BMG": rng.uniform(0, 0.05) * pl}))
+    assets = [Asset("CRA", total_units=400, unit_price=1059.38, issuer="BMG"),
+              Asset("DEB", total_units=150, unit_price=5000.0, issuer="ITAU"),
+              Asset("FUNDO", total_value=2_000_000.0)]
+    t0 = time.perf_counter()
+    r = _run(clients, assets, objective=objective, max_issuer_pct=0.05)
+    assert time.perf_counter() - t0 < 30
+    assert r.unique_clients > 0
+    assert not any(w.startswith("Solver") for w in r.warnings)
