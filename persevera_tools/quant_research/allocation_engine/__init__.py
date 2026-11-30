@@ -18,6 +18,7 @@ from .core import (
     AllocationResult,
     Asset,
     REASONS,
+    TIEBREAKS,
     Client,
     ClientAllocation,
     ClientDiagnostic,
@@ -34,6 +35,7 @@ __all__ = [
     "ClientAllocation",
     "ClientDiagnostic",
     "REASONS",
+    "TIEBREAKS",
     "load_snapshot",
     "normalize_issuer",
 ]

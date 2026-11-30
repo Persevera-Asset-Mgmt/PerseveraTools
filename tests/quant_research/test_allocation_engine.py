@@ -370,6 +370,10 @@ def test_load_snapshot(tmp_path):
                 "Fundos": [{"ticker": "FUNDO", "saldo_brl": 7_000.0}],
             },
             "concentracao_emissores_rf": {"banco  bmg": {"saldo_brl": 15_000.0}},
+            "targets_e_gaps": {
+                "Crédito Privado": {"target_pct": 20.0, "atual_pct": 15.5, "gap_pp": 4.5},
+                "Ações": {"target_pct": None, "atual_pct": 3.0, "gap_pp": None},
+            },
         },
         "BBB": {"patrimonio_brl": 500_000.0, "officer_atual": "Outra Pessoa"},
         "CCC": {"patrimonio_brl": 0.0, "officer_atual": "Otavio Ferreira"},
@@ -385,6 +389,8 @@ def test_load_snapshot(tmp_path):
     assert a.existing_positions == {"CRA1": 15_000.0, "FUNDO": 7_000.0}
     assert a.existing_by_issuer == {"BANCO BMG": 15_000.0}
     assert a.officer == "Otavio Ferreira"
+    assert a.class_gaps == {"Crédito Privado": pytest.approx(0.045)}
+    assert todos["BBB"].class_gaps == {}
     assert todos["BBB"].cash == 0.0
 
     assert [c.code for c in load_snapshot(str(path), officer_filter="otavio")] == ["AAA"]
@@ -397,6 +403,9 @@ def test_parse_asset_cli():
     a = _parse_asset("CRA022008NF:18:1059.38:BANCO BMG")
     assert (a.ticker, a.total_units, a.unit_price, a.issuer) == ("CRA022008NF", 18, 1059.38,
                                                                   "BANCO BMG")
+    c = _parse_asset("CRA1:10:1000:BMG:Crédito Privado")
+    assert (c.issuer, c.asset_class) == ("BMG", "Crédito Privado")
+    assert _parse_asset("FUNDO::5000::Multimercado").asset_class == "Multimercado"
     b = _parse_asset("M8CREDIT::59850.30")
     assert not b.is_discrete and b.total_value == 59850.30 and b.issuer is None
     for ruim in ("CRA:18", ":18:100", "CRA:x:100"):
@@ -608,3 +617,103 @@ def test_diagnostico_consistente(seed, objective, topup):
             # precisava (oferta, caixa ou emissor)
             assert d.reason in ("offer_exhausted", "cash_used_in_round",
                                 "issuer_used_in_round")
+
+
+# ── Critério de desempate ────────────────────────────────────────────────────
+
+CRED = "Crédito Privado"
+
+
+def _cra(units: int, **kw) -> Asset:
+    return Asset("CRA", total_units=units, unit_price=1000.0, asset_class=CRED, **kw)
+
+
+@pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
+def test_desempate_gap_da_classe(objective):
+    # só cabe um cliente; B é o mais abaixo da meta e C está acima (gap negativo)
+    clients = [Client("A", PL, 200_000, class_gaps={CRED: 0.0}),
+               Client("B", PL, 200_000, class_gaps={CRED: 0.05}),
+               Client("C", PL, 200_000, class_gaps={CRED: -0.03})]
+    r = _run(clients, [_cra(15)], objective=objective)
+    assert set(_by_key(r)) == {("B", "CRA")}
+    assert not any("Desempate" in w for w in r.warnings)
+
+
+@pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
+def test_desempate_caixa_ocioso(objective):
+    clients = [Client("A", PL, 100_000), Client("B", PL, 200_000), Client("C", PL, 150_000)]
+    r = _run(clients, [_cra(15)], objective=objective, tiebreak="idle_cash")
+    assert set(_by_key(r)) == {("B", "CRA")}
+
+
+def test_desempate_equilibrio_entre_officers():
+    # cabem dois clientes; o volume preferiria dois de X (lote mínimo maior)
+    clients = [Client("A", 2 * PL, 400_000, officer="X"),
+               Client("B", 2 * PL, 400_000, officer="X"),
+               Client("C", 2 * PL, 400_000, officer="X"),
+               Client("D", PL, 200_000, officer="Y")]
+    asset = Asset("CRA", total_units=60, unit_price=1000.0)
+    por_volume = _run(clients, [asset], tiebreak="volume", topup=False)
+    assert por_volume.unique_clients == 2
+    assert ("D", "CRA") not in _by_key(por_volume)
+    por_officer = _run(clients, [asset], tiebreak="officer_balance", topup=False)
+    assert por_officer.unique_clients == 2
+    assert ("D", "CRA") in _by_key(por_officer)
+
+
+def test_desempate_por_volume_favorece_lote_maior():
+    clients = [Client("P", PL, 200_000), Client("G", 2 * PL, 400_000)]
+    r = _run(clients, [Asset("CRA", total_units=30, unit_price=1000.0)],
+             tiebreak="volume", topup=False)
+    assert _by_key(r) == {("G", "CRA"): 30}
+
+
+def test_desempate_gap_sem_classe_avisa_e_usa_volume():
+    clients = [Client("P", PL, 200_000, class_gaps={CRED: 0.10}),
+               Client("G", 2 * PL, 400_000)]
+    r = _run(clients, [Asset("CRA", total_units=30, unit_price=1000.0)], topup=False)
+    assert _by_key(r) == {("G", "CRA"): 30}
+    assert any("sem classe para CRA" in w for w in r.warnings)
+
+
+def test_desempate_nao_muda_o_objetivo_principal():
+    # 120 cotas, mínimo 15: cabem 8 clientes com qualquer critério
+    clients = [Client(f"C{i}", PL, 200_000, officer=f"O{i % 3}",
+                      class_gaps={CRED: i / 100}) for i in range(10)]
+    for tiebreak in ("class_gap", "idle_cash", "officer_balance", "volume"):
+        r = _run(clients, [_cra(120)], tiebreak=tiebreak, topup=False)
+        assert r.unique_clients == 8, tiebreak
+    gap = _run(clients, [_cra(120)], topup=False)
+    assert {k[0] for k in _by_key(gap)} == {f"C{i}" for i in range(2, 10)}
+
+
+def test_config_desempate_invalido():
+    with pytest.raises(ValueError, match="tiebreak"):
+        AllocationConfig(tiebreak="outro")
+
+
+@pytest.mark.parametrize("seed", range(20))
+@pytest.mark.parametrize("tiebreak", ["class_gap", "idle_cash", "officer_balance"])
+@pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
+def test_desempate_mantem_invariantes_e_objetivo(seed, tiebreak, objective):
+    clients, assets = _universo(seed)
+    for k, c in enumerate(clients):
+        c.officer = f"O{k % 3}"
+        c.class_gaps = {CRED: (k % 4 - 1) / 50}
+    for a in assets:
+        a.asset_class = CRED
+    base = _run(clients, assets, objective=objective, tiebreak="volume",
+                max_issuer_pct=0.05, topup=False)
+    r = _run(clients, assets, objective=objective, tiebreak=tiebreak,
+             max_issuer_pct=0.05, topup=False)
+    if objective == "max_clients":
+        assert r.unique_clients == base.unique_clients
+    else:
+        assert r.total_value_allocated == pytest.approx(base.total_value_allocated, abs=0.01)
+    cmap = {c.code: c for c in clients}
+    gasto: dict[str, float] = {}
+    for a in r.allocations:
+        gasto[a.client_code] = gasto.get(a.client_code, 0.0) + a.value
+    for code, s in gasto.items():
+        c = cmap[code]
+        assert c.cash - s >= 0.05 * c.pl - EPS

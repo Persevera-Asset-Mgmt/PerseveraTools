@@ -11,37 +11,44 @@ from __future__ import annotations
 
 import argparse
 
-from .core import AllocationConfig, AllocationEngine, Asset
+from .core import TIEBREAKS, AllocationConfig, AllocationEngine, Asset
 from .loaders import load_snapshot
 
 
 def _parse_asset(s: str) -> Asset:
     """
     Parse asset string do CLI.
-    Discreto  : "CRA022008NF:18:1059.38" ou "CRA022008NF:18:1059.38:EMISSOR"
-    Contínuo  : "M8CREDIT::59850.30" ou "M8CREDIT::59850.30:EMISSOR"
+    Discreto  : "CRA022008NF:18:1059.38[:EMISSOR[:CLASSE]]"
+    Contínuo  : "M8CREDIT::59850.30[:EMISSOR[:CLASSE]]"
     """
     parts = s.split(":")
     issuer = None
+    asset_class = None
+    if len(parts) == 5:
+        asset_class = parts[4] or None
+        parts = parts[:4]
     if len(parts) == 4:
         issuer = parts[3] or None
         parts = parts[:3]
     if len(parts) != 3:
         raise ValueError(
             f"Formato inválido para ativo '{s}'. "
-            "Use TICKER:QTD:PRECO[:EMISSOR] (discreto) ou TICKER::VALOR_TOTAL[:EMISSOR] (contínuo)."
+            "Use TICKER:QTD:PRECO[:EMISSOR[:CLASSE]] (discreto) ou "
+            "TICKER::VALOR_TOTAL[:EMISSOR[:CLASSE]] (contínuo)."
         )
     ticker = parts[0]
     if not ticker:
         raise ValueError(f"Ticker vazio na string de ativo '{s}'.")
     try:
         if parts[1] == "":
-            return Asset(ticker=ticker, total_value=float(parts[2]), issuer=issuer)
+            return Asset(ticker=ticker, total_value=float(parts[2]), issuer=issuer,
+                         asset_class=asset_class)
         return Asset(
             ticker=ticker,
             total_units=int(parts[1]),
             unit_price=float(parts[2]),
             issuer=issuer,
+            asset_class=asset_class,
         )
     except (ValueError, TypeError) as exc:
         raise ValueError(
@@ -58,8 +65,9 @@ def main():
         "--ativos", nargs="+", required=True,
         help=(
             "Lista de ativos. "
-            "Discreto: TICKER:QTD:PRECO[:EMISSOR] (ex: CRA022008NF:18:1059.38:BANCO BMG). "
-            "Contínuo: TICKER::VALOR_TOTAL[:EMISSOR] (ex: MEUFI::100000)"
+            "Discreto: TICKER:QTD:PRECO[:EMISSOR[:CLASSE]] "
+            "(ex: CRA022008NF:18:1059.38:BANCO BMG:Crédito Privado). "
+            "Contínuo: TICKER::VALOR_TOTAL[:EMISSOR[:CLASSE]] (ex: MEUFI::100000)"
         ),
     )
     parser.add_argument("--officer", help="Filtrar por officer (ex: 'Otavio Ferreira' ou 'otavio')")
@@ -75,6 +83,8 @@ def main():
                         help="Caixa mínimo pós-alocação (%% PL). Default: 5.0")
     parser.add_argument("--objetivo", choices=["max_clients", "max_volume"],
                         default="max_clients")
+    parser.add_argument("--desempate", choices=list(TIEBREAKS), default="class_gap",
+                        help="Critério de desempate. Default: class_gap")
     parser.add_argument("--ignore-existing", action="store_true",
                         help="Ignorar posições existentes no cálculo do gap")
     parser.add_argument("--no-topup", action="store_true",
@@ -95,6 +105,7 @@ def main():
         max_issuer_pct=args.max_issuer_pct / 100 if args.max_issuer_pct is not None else None,
         min_cash_pct_after=args.min_cash / 100,
         objective=args.objetivo,
+        tiebreak=args.desempate,
         consider_existing=not args.ignore_existing,
         topup=not args.no_topup,
     )
