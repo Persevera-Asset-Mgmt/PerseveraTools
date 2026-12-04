@@ -66,6 +66,9 @@ def test_asset_continuo_exige_valor_total():
     dict(issuer_unknown_policy="outro"),
     dict(time_limit_s=0),
     dict(tiebreak_time_limit_s=-1),
+    dict(client_margin=-1),
+    dict(client_margin=1.5),
+    dict(client_margin=True),
 ])
 def test_config_invalida(kw):
     with pytest.raises(ValueError):
@@ -637,6 +640,7 @@ def test_desempate_gap_da_classe(objective):
     r = _run(clients, [_cra(15)], objective=objective)
     assert set(_by_key(r)) == {("B", "CRA")}
     assert not any("Desempate" in w for w in r.warnings)
+    assert not any("abaixo da meta" in w for w in r.warnings)
 
 
 @pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
@@ -717,3 +721,87 @@ def test_desempate_mantem_invariantes_e_objetivo(seed, tiebreak, objective):
     for code, s in gasto.items():
         c = cmap[code]
         assert c.cash - s >= 0.05 * c.pl - EPS
+
+
+# ── Margem de clientes ───────────────────────────────────────────────────────
+
+def _margem_clients():
+    # A e B (PL 500 mil, lote 8) cabem juntos em 16 cotas; G (PL 1 mi, lote 15) só sozinho
+    return [Client("A", PL / 2, 200_000, class_gaps={CRED: 0.0}),
+            Client("B", PL / 2, 200_000, class_gaps={CRED: 0.0}),
+            Client("G", PL, 200_000, class_gaps={CRED: 0.05})]
+
+
+@pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
+def test_margem_zero_mantem_o_maximo(objective):
+    r = _run(_margem_clients(), [_cra(16)], objective=objective, topup=False)
+    assert {k[0] for k in _by_key(r)} == {"A", "B"}
+    assert r.unique_clients == r.max_clients_possible == 2
+
+
+@pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
+@pytest.mark.parametrize("margem", [1, 5])
+def test_margem_deixa_o_criterio_decidir(objective, margem):
+    r = _run(_margem_clients(), [_cra(16)], objective=objective, topup=False,
+             client_margin=margem)
+    assert {k[0] for k in _by_key(r)} == {"G"}
+    assert r.unique_clients == 1 and r.max_clients_possible == 2
+    if objective == "max_volume":
+        assert r.total_value_allocated == pytest.approx(16_000)
+
+
+def _sem_criterio_clients():
+    # A e B (lote 8) cabem juntos em 20 cotas; G (PL 1,2 mi, lote 18) tem lote maior que A+B
+    return [Client("A", PL / 2, 200_000, officer="X", class_gaps={CRED: 0.0}),
+            Client("B", PL / 2, 200_000, officer="X", class_gaps={CRED: 0.0}),
+            Client("G", 1.2 * PL, 200_000, officer="X", class_gaps={CRED: 0.0})]
+
+
+@pytest.mark.parametrize("tiebreak", ["officer_balance", "class_gap", "idle_cash", "volume"])
+@pytest.mark.parametrize("topup", [True, False])
+def test_margem_sem_criterio_nao_cede_cliente(tiebreak, topup):
+    clients = _sem_criterio_clients()
+    if tiebreak == "idle_cash":  # caixa no mínimo: nota zero para todos
+        clients = [Client(c.code, c.pl, 0.05 * c.pl + 20_000, officer="X") for c in clients]
+    r = _run(clients, [_cra(20)], tiebreak=tiebreak, topup=topup, client_margin=1)
+    assert {k[0] for k in _by_key(r)} == {"A", "B"}
+
+
+def test_margem_nao_cede_cliente_de_nota_zero_por_volume():
+    # H tem gap; A, B e G não. H+A+B (3 clientes) e H+G (2) têm a mesma nota.
+    clients = [Client("H", PL / 2, 200_000, class_gaps={CRED: 0.05}),
+               Client("A", PL / 2, 200_000, class_gaps={CRED: 0.0}),
+               Client("B", PL / 2, 200_000, class_gaps={CRED: 0.0}),
+               Client("G", 1.4 * PL, 200_000, class_gaps={CRED: 0.0})]
+    r = _run(clients, [_cra(30)], topup=False, client_margin=1)
+    assert {k[0] for k in _by_key(r)} == {"H", "A", "B"}
+
+
+@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
+@pytest.mark.parametrize("topup", [True, False])
+def test_margem_zero_igual_ao_padrao(seed, objective, topup):
+    clients, assets = _universo(seed)
+    base = _run(clients, assets, objective=objective, topup=topup)
+    r = _run(clients, assets, objective=objective, topup=topup, client_margin=0)
+    assert _by_key(r) == _by_key(base)
+    assert r.max_clients_possible is None or r.unique_clients >= r.max_clients_possible
+
+
+def test_margem_com_topup_respeita_o_piso():
+    r = _run(_margem_clients(), [_cra(16)], client_margin=1)
+    assert r.unique_clients >= r.max_clients_possible - 1
+
+
+def test_resumo_mostra_clientes_cedidos():
+    r = _run(_margem_clients(), [_cra(16)], topup=False, client_margin=1)
+    assert "Clientes: 1 de 2 possíveis (margem 1)" in r.summary()
+    assert "possíveis" not in _run(_margem_clients(), [_cra(16)], topup=False).summary()
+
+
+def test_desempate_gap_sem_carteira_abaixo_da_meta_avisa():
+    clients = [Client("P", PL, 200_000, class_gaps={CRED: -0.01}),
+               Client("G", 2 * PL, 400_000, class_gaps={CRED: 0.0})]
+    r = _run(clients, [_cra(30)], topup=False)
+    assert _by_key(r) == {("G", "CRA"): 30}
+    assert any("nenhuma carteira elegível abaixo da meta" in w for w in r.warnings)
