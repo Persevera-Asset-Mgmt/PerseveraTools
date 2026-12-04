@@ -773,6 +773,12 @@ class AllocationEngine:
             stages.append((criterion, tb_time, _TIEBREAK_GAP, "tiebreak"))
 
         warnings: list[str] = []
+        if (cfg.tiebreak == "class_gap" and criterion is None
+                and any(assets[j].asset_class for _, j, _, _ in pairs)):
+            warnings.append(
+                "Desempate por gap da classe: nenhuma carteira elegível abaixo da meta da "
+                "classe; desempate por volume."
+            )
 
         def solve(objective, time_limit, gap, extra):
             a_mat = coo_matrix((vals, (rows, cols)), shape=(len(lb), n_var)).tocsr()

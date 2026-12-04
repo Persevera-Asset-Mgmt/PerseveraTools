@@ -2,7 +2,7 @@
 
 - **Status:** Implementado (testes no PR #57, MILP no #58, diagnóstico no #59 e critério de
   desempate no branch `feat/allocation-engine-desempate`; o Hub ainda não atualizou o pin)
-- **Atualizado em:** 2026-11-30 (diagnóstico por cliente e critério de desempate)
+- **Atualizado em:** 2026-12-04 (margem de clientes)
 
 O `allocation_engine` distribui uma oferta (CRA, CRI, debêntures, fundos) entre
 as carteiras administradas. O Hub o usa na página Otimizador de Alocação
@@ -163,7 +163,9 @@ carteiras de PL maior. Agora o critério é configurável em
   política na classe do ativo. Usa `Asset.asset_class` e `Client.class_gaps`
   (meta − atual, em fração do PL); `load_snapshot` preenche esse campo a
   partir de `targets_e_gaps`. Carteira acima da meta conta como gap zero.
-  Ativo sem classe gera aviso e cai no desempate por volume.
+  Ativo sem classe gera aviso e cai no desempate por volume. Se nenhuma
+  carteira elegível está abaixo da meta, também cai no volume, com o aviso
+  "nenhuma carteira elegível abaixo da meta da classe".
 - **`idle_cash`:** prioriza a carteira com mais caixa acima do mínimo, em %
   do PL.
 - **`officer_balance`:** maximiza a fração de clientes elegíveis atendidos
@@ -205,6 +207,29 @@ para todos no lote mínimo. O solver acha 169 clientes, mas o limite que prova
 (o `build_ticker_class_lookup` já existe) e `Client.class_gaps` no
 `clients_from_snapshot`, e oferecer o critério na tela. Até lá, o padrão
 gera o aviso "sem classe" e o desempate se comporta como antes.
+
+## Margem de clientes (2026-12-04)
+
+**Problema:** com ativo em cotas e oferta pequena, o máximo de clientes
+costuma ter uma única solução: as carteiras de menor lote mínimo. O critério
+de desempate nunca age. Caso real no Hub (CRA022008NF, 50 cotas a
+R$ 1.059,38): as 16 combinações de objetivo, critério e top-up deram as
+mesmas 8 carteiras, cujos lotes somavam 49 cotas; o menor lote de fora tinha
+11. Havia 26 carteiras elegíveis sem nada.
+
+**Mudança:** `AllocationConfig.client_margin` (inteiro ≥ 0, padrão 0). A
+etapa de clientes fixa o piso das seguintes em `máximo − client_margin` (nunca
+abaixo de 0), e o critério decide dentro dessa folga. O máximo provado sai em
+`AllocationResult.max_clients_possible` e o resumo mostra "Clientes: k de n
+possíveis (margem m)" quando houve cessão. No `max_volume`, o piso do volume
+não muda.
+
+- Com margem 0 o resultado é idêntico ao anterior (teste com 40 universos).
+- A solução só troca quando o critério melhora estritamente: margem não cede
+  cliente sem ganho no critério (ex.: `officer_balance` com um officer só).
+- `class_gap` e `idle_cash` somam as notas dos clientes atendidos, então cada
+  cliente a mais ainda conta; a margem troca clientes só quando os que entram
+  pesam mais que os que saem.
 
 ## Em aberto
 

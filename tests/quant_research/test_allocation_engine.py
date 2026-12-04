@@ -640,6 +640,7 @@ def test_desempate_gap_da_classe(objective):
     r = _run(clients, [_cra(15)], objective=objective)
     assert set(_by_key(r)) == {("B", "CRA")}
     assert not any("Desempate" in w for w in r.warnings)
+    assert not any("abaixo da meta" in w for w in r.warnings)
 
 
 @pytest.mark.parametrize("objective", ["max_clients", "max_volume"])
@@ -775,3 +776,11 @@ def test_resumo_mostra_clientes_cedidos():
     r = _run(_margem_clients(), [_cra(16)], topup=False, client_margin=1)
     assert "Clientes: 1 de 2 possíveis (margem 1)" in r.summary()
     assert "possíveis" not in _run(_margem_clients(), [_cra(16)], topup=False).summary()
+
+
+def test_desempate_gap_sem_carteira_abaixo_da_meta_avisa():
+    clients = [Client("P", PL, 200_000, class_gaps={CRED: -0.01}),
+               Client("G", 2 * PL, 400_000, class_gaps={CRED: 0.0})]
+    r = _run(clients, [_cra(30)], topup=False)
+    assert _by_key(r) == {("G", "CRA"): 30}
+    assert any("nenhuma carteira elegível abaixo da meta" in w for w in r.warnings)
