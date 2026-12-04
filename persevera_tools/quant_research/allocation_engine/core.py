@@ -157,8 +157,15 @@ class AllocationConfig:
     time_limit_s: float = 60.0           # limite do solver no objetivo principal
     tiebreak_time_limit_s: float = 15.0  # limite no desempate (2º estágio)
     tiebreak: str = "class_gap"       # ver TIEBREAKS
+    # Quantos clientes abaixo do máximo o desempate pode ceder (0 = sempre o máximo)
+    client_margin: int = 0
 
     def __post_init__(self):
+        if (not isinstance(self.client_margin, int) or isinstance(self.client_margin, bool)
+                or self.client_margin < 0):
+            raise ValueError(
+                f"client_margin deve ser um inteiro >= 0, recebido: {self.client_margin!r}"
+            )
         if self.tiebreak not in TIEBREAKS:
             raise ValueError(
                 f"tiebreak deve ser um de {TIEBREAKS}, recebido: '{self.tiebreak}'"
@@ -274,6 +281,8 @@ class AllocationResult:
     config: AllocationConfig
     warnings: list[str] = field(default_factory=list)
     diagnostics: list[ClientDiagnostic] = field(default_factory=list)
+    # Máximo de clientes provado na etapa de clientes do solver (None sem par elegível)
+    max_clients_possible: Optional[int] = None
 
     def diagnostics_dataframe(self):
         """Um registro por par cliente × ativo, com status e motivo (requer pandas)."""
@@ -327,8 +336,14 @@ class AllocationResult:
             f"=== Resultado de Alocação ===",
             f"Clientes únicos alocados : {self.unique_clients}",
             f"Volume total alocado     : R${self.total_value_allocated:,.2f}",
-            "",
         ]
+        if (self.max_clients_possible is not None
+                and self.unique_clients < self.max_clients_possible):
+            lines.append(
+                f"Clientes: {self.unique_clients} de {self.max_clients_possible} possíveis "
+                f"(margem {self.config.client_margin})"
+            )
+        lines.append("")
         if self.warnings:
             lines.append("Avisos:")
             for warning in self.warnings:
@@ -400,7 +415,7 @@ class AllocationEngine:
         eligibility = self._build_eligibility(clients, assets)
 
         # 2. Otimizar: atribuir ativos a clientes (MILP)
-        raw, solver_warnings = self._optimize(clients, assets, eligibility)
+        raw, solver_warnings, max_clients = self._optimize(clients, assets, eligibility)
         warnings.extend(solver_warnings)
 
         # 3. Top-up: distribuir cotas remanescentes dentro do max_pct
@@ -408,7 +423,9 @@ class AllocationEngine:
             raw = self._topup(clients, assets, raw, eligibility)
 
         # 4. Montar resultado
-        return self._build_result(clients, assets, raw, warnings, eligibility)
+        result = self._build_result(clients, assets, raw, warnings, eligibility)
+        result.max_clients_possible = max_clients
+        return result
 
     # ------------------------------------------------------------------
     # Eligibility
@@ -565,7 +582,7 @@ class AllocationEngine:
         clients: list[Client],
         assets: list[Asset],
         eligibility: dict,
-    ) -> tuple[dict[tuple[str, str], float], list[str]]:
+    ) -> tuple[dict[tuple[str, str], float], list[str], Optional[int]]:
         """
         Atribui ativos a clientes resolvendo um MILP em estágios lexicográficos.
 
@@ -583,7 +600,9 @@ class AllocationEngine:
         do emissor. Os limites por par (max_pct, posição existente, caixa e emissor
         isolados) já vêm de ``_build_eligibility``.
 
-        Retorna ({(cliente, ticker): cotas_ou_valor}, avisos).
+        A etapa de clientes fixa o piso das seguintes em máximo − ``client_margin``.
+
+        Retorna ({(cliente, ticker): cotas_ou_valor}, avisos, máximo de clientes).
         """
         cfg = self.config
 
@@ -605,7 +624,7 @@ class AllocationEngine:
                 if 0 < lo <= hi:
                     pairs.append((i, j, lo, hi))
         if not pairs:
-            return {}, []
+            return {}, [], None
 
         n_p, n_c = len(pairs), len(clients)
         volume_mode = cfg.objective == "max_volume"
@@ -771,6 +790,7 @@ class AllocationEngine:
         # os anteriores fixados por restrição. Um estágio de desempate que não
         # termina a tempo, ou não melhora, mantém a solução anterior.
         floors: list[tuple[np.ndarray, float]] = []
+        max_clients: Optional[int] = None
         sol = None
         for k, (obj, time_limit, gap, kind) in enumerate(stages):
             extra = [LinearConstraint(v.reshape(1, -1), fl, np.inf) for v, fl in floors]
@@ -780,7 +800,7 @@ class AllocationEngine:
             if k == 0:
                 if res is None:
                     warnings.append("Solver não encontrou solução; nenhuma alocação gerada.")
-                    return {}, warnings
+                    return {}, warnings, None
                 if res.status != 0:
                     goal = "volume" if volume_mode else "número de clientes"
                     warnings.append(
@@ -797,7 +817,9 @@ class AllocationEngine:
             if kind == "volume":
                 floors.append((obj, val - _VOLUME_TOL))
             elif kind == "clients":
-                floors.append((obj, round(val) - 0.5))
+                # A margem deixa o desempate ceder até client_margin clientes do máximo
+                max_clients = round(val)
+                floors.append((obj, max(0, max_clients - cfg.client_margin) - 0.5))
 
         assignment: dict[tuple[str, str], float] = {}
         for p, (i, j, _, _) in enumerate(pairs):
@@ -806,7 +828,7 @@ class AllocationEngine:
             a = assets[j]
             q = int(round(float(np.clip(sol[x0 + p], min_u[p], max_u[p]))))                 if volume_mode else int(min_u[p])
             assignment[(clients[i].code, a.ticker)] = q if a.is_discrete else q / 100
-        return assignment, warnings
+        return assignment, warnings, max_clients
 
     def _tiebreak_criterion(
         self,
