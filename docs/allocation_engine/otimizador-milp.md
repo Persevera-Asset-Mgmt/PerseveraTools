@@ -217,16 +217,22 @@ R$ 1.059,38): as 16 combinações de objetivo, critério e top-up deram as
 mesmas 8 carteiras, cujos lotes somavam 49 cotas; o menor lote de fora tinha
 11. Havia 26 carteiras elegíveis sem nada.
 
-**Mudança:** `AllocationConfig.client_margin` (inteiro ≥ 0, padrão 0). A
-etapa de clientes fixa o piso das seguintes em `máximo − client_margin` (nunca
-abaixo de 0), e o critério decide dentro dessa folga. O máximo provado sai em
+**Mudança:** `AllocationConfig.client_margin` (inteiro ≥ 0, padrão 0). Os
+estágios normais rodam como antes, com o piso no máximo de clientes. Depois,
+numa fase própria, o critério puro (sem o volume que só separa empates) é
+otimizado de novo com o piso em `máximo − client_margin` (nunca abaixo de 0).
+A troca só vale se o critério melhorar de fato; aí o motor busca o máximo de
+clientes que mantém esse critério. Sem critério ativo (`volume`, `class_gap`
+sem carteira abaixo da meta, `officer_balance` com um officer), a margem não
+age: na primeira versão o desempate por volume cedia clientes sem ganho
+(achado da revisão). O máximo provado sai em
 `AllocationResult.max_clients_possible` e o resumo mostra "Clientes: k de n
 possíveis (margem m)" quando houve cessão. No `max_volume`, o piso do volume
 não muda.
 
 - Com margem 0 o resultado é idêntico ao anterior (teste com 40 universos).
-- A solução só troca quando o critério melhora estritamente: margem não cede
-  cliente sem ganho no critério (ex.: `officer_balance` com um officer só).
+- Margem não cede cliente sem ganho no critério: nem para o volume, nem para
+  trocar carteiras de nota zero (há testes dos dois casos).
 - `class_gap` e `idle_cash` somam as notas dos clientes atendidos, então cada
   cliente a mais ainda conta; a margem troca clientes só quando os que entram
   pesam mais que os que saem.

@@ -49,6 +49,8 @@ _VOLUME_TOL = 0.005
 _TIEBREAK_GAP = 1e-3
 
 TIEBREAKS = ("class_gap", "idle_cash", "officer_balance", "volume")
+# Ganho mínimo do critério (notas em [0, 1]) para a margem trocar clientes.
+_MARGIN_MIN_GAIN = 1e-6
 # Peso total do volume quando ele só separa empates do critério escolhido.
 _VOLUME_EPS = 1e-3
 
@@ -752,6 +754,7 @@ class AllocationEngine:
         criterion = self._tiebreak_criterion(
             clients, assets, pairs, min_u * price, n_var, y0, t_col,
         )
+        pure_criterion = criterion
         if criterion is not None and not volume_mode:
             # volume no mínimo, com peso total ≤ _VOLUME_EPS, separa empates do critério
             vmin = min_u * price
@@ -823,9 +826,37 @@ class AllocationEngine:
             if kind == "volume":
                 floors.append((obj, val - _VOLUME_TOL))
             elif kind == "clients":
-                # A margem deixa o desempate ceder até client_margin clientes do máximo
                 max_clients = round(val)
-                floors.append((obj, max(0, max_clients - cfg.client_margin) - 0.5))
+                floors.append((obj, max_clients - 0.5))
+
+        # Margem de clientes: com o piso baixado para máximo − margem, o critério puro
+        # (sem o volume que só separa empates) é otimizado de novo. A troca só vale se
+        # ele melhorar de fato; depois, o máximo de clientes com aquele critério.
+        if (cfg.client_margin > 0 and pure_criterion is not None
+                and max_clients is not None and max_clients > 0):
+            low = [(v, max(0, max_clients - cfg.client_margin) - 0.5) if v is obj_clients
+                   else (v, fl) for v, fl in floors]
+            officer_extra = [officer_lc] if officer_lc is not None else []
+
+            def with_floors(fl_list):
+                return [LinearConstraint(v.reshape(1, -1), fl, np.inf)
+                        for v, fl in fl_list] + officer_extra
+
+            res = solve(pure_criterion, tb_time, _TIEBREAK_GAP, with_floors(low))
+            base = float(pure_criterion @ sol)
+            if res is not None:
+                cand = fix_t(res.x)
+                gained = float(pure_criterion @ cand)
+                if (all(float(v @ cand) >= fl - 1e-9 for v, fl in low)
+                        and gained > base + _MARGIN_MIN_GAIN):
+                    keep = low + [(pure_criterion, gained - _MARGIN_MIN_GAIN / 2)]
+                    res = solve(obj_clients, tb_time, count_gap, with_floors(keep))
+                    best = fix_t(res.x) if res is not None else None
+                    if (best is not None
+                            and all(float(v @ best) >= fl - 1e-9 for v, fl in keep)
+                            and float(obj_clients @ best) > float(obj_clients @ cand)):
+                        cand = best
+                    sol = cand
 
         assignment: dict[tuple[str, str], float] = {}
         for p, (i, j, _, _) in enumerate(pairs):

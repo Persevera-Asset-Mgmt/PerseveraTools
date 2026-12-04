@@ -750,10 +750,31 @@ def test_margem_deixa_o_criterio_decidir(objective, margem):
         assert r.total_value_allocated == pytest.approx(16_000)
 
 
-def test_margem_sem_ganho_no_criterio_nao_cede_cliente():
-    clients = [Client(c.code, c.pl, c.cash) for c in _margem_clients()]  # sem gaps
-    r = _run(clients, [_cra(16)], tiebreak="officer_balance", topup=False, client_margin=1)
-    assert r.unique_clients == 2
+def _sem_criterio_clients():
+    # A e B (lote 8) cabem juntos em 20 cotas; G (PL 1,2 mi, lote 18) tem lote maior que A+B
+    return [Client("A", PL / 2, 200_000, officer="X", class_gaps={CRED: 0.0}),
+            Client("B", PL / 2, 200_000, officer="X", class_gaps={CRED: 0.0}),
+            Client("G", 1.2 * PL, 200_000, officer="X", class_gaps={CRED: 0.0})]
+
+
+@pytest.mark.parametrize("tiebreak", ["officer_balance", "class_gap", "idle_cash", "volume"])
+@pytest.mark.parametrize("topup", [True, False])
+def test_margem_sem_criterio_nao_cede_cliente(tiebreak, topup):
+    clients = _sem_criterio_clients()
+    if tiebreak == "idle_cash":  # caixa no mínimo: nota zero para todos
+        clients = [Client(c.code, c.pl, 0.05 * c.pl + 20_000, officer="X") for c in clients]
+    r = _run(clients, [_cra(20)], tiebreak=tiebreak, topup=topup, client_margin=1)
+    assert {k[0] for k in _by_key(r)} == {"A", "B"}
+
+
+def test_margem_nao_cede_cliente_de_nota_zero_por_volume():
+    # H tem gap; A, B e G não. H+A+B (3 clientes) e H+G (2) têm a mesma nota.
+    clients = [Client("H", PL / 2, 200_000, class_gaps={CRED: 0.05}),
+               Client("A", PL / 2, 200_000, class_gaps={CRED: 0.0}),
+               Client("B", PL / 2, 200_000, class_gaps={CRED: 0.0}),
+               Client("G", 1.4 * PL, 200_000, class_gaps={CRED: 0.0})]
+    r = _run(clients, [_cra(30)], topup=False, client_margin=1)
+    assert {k[0] for k in _by_key(r)} == {"H", "A", "B"}
 
 
 @pytest.mark.parametrize("seed", range(10))
